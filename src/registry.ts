@@ -15,30 +15,25 @@ export const registrationSchema = z.strictObject({
 export type Registration = z.output<typeof registrationSchema>
 export type RegistrationStatus = Registration & {
   challenge: string
-  state: 'awaiting_credentials' | 'checking_repository' | 'needs_attention' | 'active'
-  baseBranch: string | null
-  detail: string | null
+  state: 'awaiting_credentials' | 'active'
 }
 type Row = {
   registration: Registration
   challenge: string
   packet: string | null
-  branch: string | null
-  detail: string | null
+  active: boolean
 }
 const statusColumns = `registration, enrollment_challenge AS challenge, enrollment_packet AS packet,
-  binding->>'baseBranch' AS branch, registration_error AS detail`
+  binding IS NOT NULL AS active`
 function statusOf(row: Row): RegistrationStatus {
-  const state = row.branch ? 'active' : !row.packet ? 'awaiting_credentials' : row.detail ? 'needs_attention' : 'checking_repository'
-  return { ...row.registration, challenge: row.challenge, baseBranch: row.branch, state, detail: row.detail }
+  return { ...row.registration, challenge: row.challenge, state: row.active ? 'active' : 'awaiting_credentials' }
 }
 
 const hash = z.string().regex(/^[a-f\d]{64}$/)
 const credentialsSchema = z.strictObject({
   leadHash: hash, workerHash: hash, packetHash: hash, webhookCiphertext: z.string().min(1).max(65536),
 })
-export type RegistrationCheck = { registration: Registration; token: string; challenge: string; webhookCiphertext: string }
-export type ActiveRegistration = Registration & { baseBranch: string; webhookCiphertext: string }
+export type ActiveRegistration = Registration & { webhookCiphertext: string }
 
 export class ProjectRegistry {
   constructor(private readonly pool: Pool) {}
@@ -82,7 +77,8 @@ export class ProjectRegistry {
          ON CONFLICT DO NOTHING`, [id, leadHash, workerHash])
       if (keys.rowCount !== 2) throw new EngineError('conflict', 'Credentials already in use')
       const updated = await client.query<Row>(
-        `UPDATE rakazo_projects SET enrollment_packet=$2, webhook_ciphertext=$3, next_registration_check=now()
+        `UPDATE rakazo_projects SET enrollment_packet=$2, webhook_ciphertext=$3,
+         binding=jsonb_build_object('repository', registration->'repository', 'cloudEnvironment', registration->'cloudEnvironment')
          WHERE id=$1 RETURNING ${statusColumns}`, [id, packetHash, webhookCiphertext])
       return statusOf(updated.rows[0])
     })
@@ -117,37 +113,10 @@ export class ProjectRegistry {
     return rows[0] ?? null
   }
 
-  async claimCheck(): Promise<RegistrationCheck | null> {
-    const token = randomUUID()
-    const { rows } = await this.pool.query<{ registration: Registration; challenge: string; webhookCiphertext: string }>(
-      `UPDATE rakazo_projects SET registration_check_token=$1, next_registration_check=now()+interval '3 minutes'
-       WHERE id=(SELECT id FROM rakazo_projects WHERE registration IS NOT NULL AND binding IS NULL
-         AND enrollment_packet IS NOT NULL AND next_registration_check<=now()
-         ORDER BY next_registration_check, id LIMIT 1 FOR UPDATE SKIP LOCKED)
-       RETURNING registration, enrollment_challenge AS challenge, webhook_ciphertext AS "webhookCiphertext"`, [token])
-    return rows[0] ? { ...rows[0], token } : null
-  }
-
-  async activate(check: RegistrationCheck, baseBranch: string): Promise<void> {
-    await this.pool.query(
-      `UPDATE rakazo_projects SET binding=jsonb_build_object('repository',registration->'repository',
-         'baseBranch',$3::text,'cloudEnvironment',registration->'cloudEnvironment'),
-         registration_error=NULL, registration_check_token=NULL, next_registration_check=NULL
-       WHERE id=$1 AND registration_check_token=$2 AND enrollment_challenge=$4 AND binding IS NULL`,
-      [check.registration.id, check.token, baseBranch, check.challenge])
-  }
-
-  async retryCheck(check: RegistrationCheck, detail: string): Promise<void> {
-    await this.pool.query(
-      `UPDATE rakazo_projects SET registration_error=$3, next_registration_check=now()+interval '60 seconds',
-       registration_check_token=NULL WHERE id=$1 AND registration_check_token=$2 AND enrollment_challenge=$4 AND binding IS NULL`,
-      [check.registration.id, check.token, detail, check.challenge])
-  }
-
   async active(): Promise<ActiveRegistration[]> {
-    const { rows } = await this.pool.query<{registration: Registration; baseBranch: string; webhookCiphertext: string}>(
-      `SELECT registration,binding->>'baseBranch' AS "baseBranch",webhook_ciphertext AS "webhookCiphertext"
+    const { rows } = await this.pool.query<{registration: Registration; webhookCiphertext: string}>(
+      `SELECT registration,webhook_ciphertext AS "webhookCiphertext"
        FROM rakazo_projects WHERE registration IS NOT NULL AND binding IS NOT NULL ORDER BY id`)
-    return rows.map(({ registration, baseBranch, webhookCiphertext }) => ({ ...registration, baseBranch, webhookCiphertext }))
+    return rows.map(({ registration, webhookCiphertext }) => ({ ...registration, webhookCiphertext }))
   }
 }

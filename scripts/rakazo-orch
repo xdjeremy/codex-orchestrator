@@ -24,7 +24,7 @@ PROJECT = "codex-orchestrator"
 
 def version(value):
     if not VERSION.fullmatch(value):
-        raise ValueError("Use an exact release such as v0.1.0.")
+        raise ValueError("Use an exact release such as v0.3.0.")
     return value
 
 
@@ -195,7 +195,8 @@ def start_install(candidate, tag):
     candidate.compose("run", "--rm", "--no-deps", "-T", "migrate")
     candidate.healthy()
     select_current(state, candidate.release)
-    print(f"Installed {tag}. Connect the proxy and the owner onboarding integration in Rakazo using the README.", flush=True)
+    print(f"Installed {tag}. Follow the README to connect the proxy and the Rakazo owner bot. "
+          "The owner can pair each project with an existing Codex Cloud environment.", flush=True)
 
 
 def drain(old, timeout):
@@ -323,7 +324,7 @@ def main():
             if op and op["command"] == "project":
                 raise ValueError("Resume the pending legacy project operation with its recorded release.")
             deployment(tag).configure("--check")
-            print("Add repositories and Cloud environments using the owner MCP connection in Rakazo.")
+            print("Set up the Cloud environment in ChatGPT, then use the Rakazo owner bot to pair its ID with a project.")
             return
         target = tag if args.command == "restart" else args.version
         if op and (op["to"] != target or op["command"] != args.command):
@@ -353,7 +354,8 @@ def main():
                 if old_db != new_db:
                     raise ValueError("This release changes the PostgreSQL service. Follow its database migration instructions before upgrading.")
             if tag != target and kit_changed(current, release):
-                print("Worker kit changed. Review the release notes and apply the matching kit changes in each target repository.", flush=True)
+                print("Worker kit changed. Apply the matching worker kit to the branch selected in each "
+                      "ChatGPT Cloud environment before dispatching new tickets. See the README.", flush=True)
             op = {"command": args.command, "from": tag, "to": target, "phase": "drain",
                   "backup": f"{tag}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid4().hex[:8]}"}
             write_json(opfile, op)

@@ -10,10 +10,15 @@ const timestamp = z.iso.datetime()
 export const threadIdSchema = z.uuid().transform(value => value.toLowerCase())
 export const projectBindingSchema = z.strictObject({
   repository: short,
-  baseBranch: short,
+  baseBranch: short.optional(),
   cloudEnvironment: short,
 })
 export type ProjectBinding = z.infer<typeof projectBindingSchema>
+export const checkoutSchema = z.strictObject({
+  repository: z.string().max(150).regex(/^[a-z\d-]+\/[a-z\d_.-]+$/i).transform(value => value.toLowerCase()),
+  baseSha: sha,
+  clientToken: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
+})
 const ticketInput = z.strictObject({
   id,
   title: short,
@@ -76,6 +81,7 @@ export type ResultInput = z.infer<typeof callbackSchemas.result>
 const update = z.strictObject({ sequence: counter, text: body, questionId: id.optional() })
 const decision = callbackSchemas.decision.extend({ runId: z.uuid() })
 export const resultSchema = callbackSchemas.result.omit({ checks: true }).extend({
+  repository: short.optional(),
   revision: counter, runId: z.uuid(), createdAt: timestamp, readyAt: timestamp.optional(),
 })
 export type StoredResult = z.infer<typeof resultSchema>
@@ -92,8 +98,8 @@ const jobSchema = z.strictObject({
   expiresAt: timestamp,
   phase: z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('claimed') }),
-    z.object({ kind: z.literal('prepared'), baseSha: sha }),
-    z.object({ kind: z.literal('dispatching'), baseSha: sha }),
+    z.object({ kind: z.literal('prepared'), baseSha: sha.optional() }),
+    z.object({ kind: z.literal('dispatching'), baseSha: sha.optional() }),
   ]),
 })
 export type Job = z.infer<typeof jobSchema>
@@ -103,6 +109,7 @@ export const ticketSchema = ticketInput.extend({
   position: counter,
   threadId: threadIdSchema.optional(),
   baseSha: sha.optional(),
+  repository: short.optional(),
   uncertainRunId: z.uuid().optional(),
   uncertainThreadObserved: z.boolean().optional(),
   updates: z.array(update),

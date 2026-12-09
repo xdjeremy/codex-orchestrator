@@ -8,6 +8,7 @@ import { Engine, EngineError, type Claim } from '../src/engine.js'
 
 const url = process.env.PG_TEST_URL
 const baseSha = 'a'.repeat(40)
+const checkout = { repository: 'fixture/repo', baseSha }
 const sha256 = 'b'.repeat(64)
 const item = { id: 'T1', title: 'Implement the feature', description: 'Describe the work', acceptance: ['Verified'] }
 
@@ -16,12 +17,50 @@ const result = {
 }
 
 async function prepare(engine: Engine, claim: Claim) {
-  await engine.recordPrepared(claim, { baseSha })
+  await engine.registerProject(claim.projectId, { repository: checkout.repository, cloudEnvironment: claim.projectId })
+  await engine.recordPrepared(claim)
   const { nonce } = await engine.issueGrant(claim)
   await engine.beginDispatch(claim)
   await engine.recordThread(claim, { threadId: claim.ticket.threadId ?? randomUUID() })
   return nonce
 }
+
+test('only an authenticated Cloud checkout establishes the ticket base and exact retries survive a lost response', { skip: !url }, async () => {
+  const pool = new Pool({ connectionString: url })
+  const engine = new Engine(pool)
+  const project = { id: randomUUID(), maxConcurrent: 1 }
+  try {
+    await migrate(pool)
+    await engine.lead(project.id, 'approve_plan', { requestId: 'plan', revision: 0, tickets: [item] })
+    const claim = await engine.claim(project, { workerId: 'launcher' })
+    assert.ok(claim)
+    const nonce = await prepare(engine, claim)
+    const report = { ...checkout, clientToken: 'q'.repeat(43) }
+    const accept = (body?: typeof report) => engine.claimGrant(project.id, claim.jobId, nonce, body)
+    await assert.rejects(accept(), /worker kit/)
+    await assert.rejects(accept({ ...report, repository: 'other/repo' }), /different repository/)
+    await assert.rejects(engine.claimGrant(project.id, randomUUID(), nonce, report), /invalid or expired/)
+    assert.equal((await engine.read(project.id, item.id)).baseSha, undefined)
+    const claims = [report, { ...report, baseSha: 'f'.repeat(40) }]
+    const attempts = await Promise.allSettled(claims.map(accept))
+    assert.equal(attempts.filter(r => r.status === 'fulfilled').length, 1)
+    const pinned = claims[attempts.findIndex(r => r.status === 'fulfilled')]
+    const restored = new Engine(pool)
+    const retry = await restored.claimGrant(project.id, claim.jobId, nonce, pinned)
+    assert.equal(retry.token, report.clientToken)
+    assert.equal(retry.baseSha, pinned.baseSha)
+    const ticket = await restored.read(project.id, item.id)
+    assert.equal(ticket.repository, checkout.repository)
+    assert.equal(ticket.baseSha, pinned.baseSha)
+    await assert.rejects(accept({ ...pinned, clientToken: 'r'.repeat(43) }), /invalid or expired/)
+    await assert.rejects(accept(), /invalid or expired/)
+    await engine.recordTurnSettled(claim, { outcome: 'completed', detail: 'Fixture finished' })
+    await assert.rejects(accept(pinned), /invalid or expired/)
+  } finally {
+    await pool.query('DELETE FROM rakazo_projects WHERE id = $1', [project.id])
+    await pool.end()
+  }
+})
 
 test('maintenance drains Cloud turns and delivery leases, then resumes the waiting ticket on its thread', { skip: !url }, async () => {
   const pool = new Pool({ connectionString: url })
@@ -36,8 +75,8 @@ test('maintenance drains Cloud turns and delivery leases, then resumes the waiti
     const claim = await engine.claim(project, { workerId: 'sender' })
     const pending = await engine.claim(other, { workerId: 'preparing' })
     assert.ok(claim && pending)
-    const grant = await engine.claimGrant(project.id, claim.jobId, await prepare(engine, claim))
-    await engine.recordPrepared(pending, { baseSha })
+    const grant = await engine.claimGrant(project.id, claim.jobId, await prepare(engine, claim), checkout)
+    await engine.recordPrepared(pending)
     await engine.callback(project.id, grant.token, 'decision', { questionId: 'q', question: 'What sentence?' })
     const delivery = await engine.leaseOutbox(project.id)
     assert.ok(delivery?.leaseToken)
@@ -81,7 +120,7 @@ test('maintenance observes lost dispatch until the operator reconciles it', { sk
     await engine.lead(project.id, 'approve_plan', { requestId: 'plan', revision: 0, tickets: [item] })
     const claim = await engine.claim(project, { workerId: 'old-worker' })
     assert.ok(claim)
-    await engine.recordPrepared(claim, { baseSha })
+    await engine.recordPrepared(claim)
     assert.equal(await engine.beginDispatch(claim), true)
     await engine.maintenance('on')
     await engine.renewClaim(claim, 30)
@@ -113,7 +152,7 @@ test('a concurrent worker claim is counted by maintenance or held until dispatch
     assert.equal(drain.busy, claim ? 1 : 0)
     assert.equal(await engine.claim(project, { workerId: 'after-on' }), null)
     if (claim) {
-      await engine.recordPrepared(claim, { baseSha })
+      await engine.recordPrepared(claim)
       assert.equal(await engine.beginDispatch(claim), false)
     }
     assert.equal((await engine.maintenance('status')).busy, 0)
@@ -154,7 +193,7 @@ test('engine lifecycle is durable across competing workers, grants, review and r
     const nonce = await prepare(engine, claim)
     await assert.rejects(engine.beginDispatch(claim), /once/)
     await assert.rejects(engine.claimGrant(other.id, claim.jobId, nonce), EngineError)
-    const { token } = await engine.claimGrant(first.id, claim.jobId, nonce)
+    const { token } = await engine.claimGrant(first.id, claim.jobId, nonce, checkout)
     await assert.rejects(engine.claimGrant(first.id, claim.jobId, nonce), EngineError)
     await assert.rejects(engine.callback(first.id, token, 'result', { ...result, baseSha: 'c'.repeat(40) }), /base/)
     await assert.rejects(engine.callback(first.id, token, 'result', { ...result, bytes: 0 }), /nonempty/)
@@ -190,7 +229,7 @@ test('engine lifecycle is durable across competing workers, grants, review and r
 
     const recover = await engine.claim(other, { workerId: 'recovering' })
     assert.ok(recover)
-    await prepare(engine, recover)
+    await engine.claimGrant(other.id, recover.jobId, await prepare(engine, recover), checkout)
     await engine.recordTurnSettled(recover, { outcome: 'unknown', detail: 'Connection dropped' })
     const reading = await engine.read(other.id, 'T1')
     assert.equal(reading.attentionKind, 'dispatch_unknown')
@@ -209,7 +248,10 @@ test('engine lifecycle is durable across competing workers, grants, review and r
     assert.equal(resumed.ticket.baseSha, baseSha)
     assert.equal(resumed.ticket.threadId, reading.threadId)
     assert.notEqual(resumed.jobId, recover.jobId)
-    await assert.rejects(engine.recordPrepared(resumed, { baseSha: 'd'.repeat(40) }), /base/)
+    const nextNonce = await prepare(engine, resumed)
+    await assert.rejects(engine.claimGrant(other.id, resumed.jobId, nextNonce, { ...checkout, baseSha: 'd'.repeat(40) }), /base/)
+    // A v0.2 helper can still claim the run on an already-pinned ticket.
+    assert.equal((await engine.claimGrant(other.id, resumed.jobId, nextNonce)).baseSha, baseSha)
   } finally {
     await pool.query('DELETE FROM rakazo_projects WHERE id = ANY($1)', [[first.id, other.id]])
     await pool.end()
@@ -225,7 +267,7 @@ test('questions and input received after a result coordinate a single continuati
     await engine.lead(project.id, 'approve_plan', { requestId: 'plan', revision: 0, tickets: [item] })
     const claim = await engine.claim(project, { workerId: 'first' })
     assert.ok(claim)
-    const { token } = await engine.claimGrant(project.id, claim.jobId, await prepare(engine, claim))
+    const { token } = await engine.claimGrant(project.id, claim.jobId, await prepare(engine, claim), checkout)
     const callback = (op: 'decision' | 'ack' | 'result', args: unknown) => engine.callback(project.id, token, op, args)
     const threadId = (await engine.read(project.id, 'T1')).threadId
     assert.ok(threadId)
@@ -239,7 +281,7 @@ test('questions and input received after a result coordinate a single continuati
     assert.equal(next.ticket.baseSha, baseSha)
     assert.equal(next.ticket.acknowledgedSequence, 1)
 
-    const nextGrant = await engine.claimGrant(project.id, next.jobId, await prepare(engine, next))
+    const nextGrant = await engine.claimGrant(project.id, next.jobId, await prepare(engine, next), checkout)
     await assert.rejects(engine.callback(project.id, token, 'ack', { sequence: 1 }), EngineError)
     assert.deepEqual(await engine.callback(project.id, nextGrant.token, 'updates', {}), {
       latestSequence: 1, updates: [{ sequence: 1, text: 'Arrived after upload' }],
@@ -300,7 +342,7 @@ test('repository bindings and Cloud thread assignments cannot move between proje
     assert.ok(a)
     assert.ok(b)
     for (const claim of [a, b]) {
-      await engine.recordPrepared(claim, { baseSha })
+      await engine.recordPrepared(claim)
       await engine.beginDispatch(claim)
     }
     const shared = randomUUID()
@@ -342,7 +384,7 @@ test('expiry before dispatch permits retry while expiry after intent preserves u
     await engine.lead(project.id, 'approve_plan', { requestId: 'plan', revision: 0, tickets: [item] })
     const prepared = await engine.claim(project, { workerId: 'prepared' })
     assert.ok(prepared)
-    await engine.recordPrepared(prepared, { baseSha })
+    await engine.recordPrepared(prepared)
     const { nonce } = await engine.issueGrant(prepared)
     await engine.renewClaim(prepared, 30)
     await pool.query('SELECT pg_sleep(0.08)')
@@ -351,15 +393,16 @@ test('expiry before dispatch permits retry while expiry after intent preserves u
     const recovered = beforeDispatch.find(Boolean)
     assert.equal(beforeDispatch.filter(Boolean).length, 1)
     assert.ok(recovered)
-    assert.equal(recovered.ticket.baseSha, baseSha)
+    assert.equal(recovered.ticket.baseSha, undefined)
     assert.notEqual(recovered.jobId, prepared.jobId)
     await assert.rejects(engine.beginDispatch(prepared), /lease/)
     await assert.rejects(engine.claimGrant(project.id, prepared.jobId, nonce), /invalid or expired/)
 
-    await engine.recordPrepared(recovered, { baseSha })
+    await engine.recordPrepared(recovered)
     const grant = await engine.issueGrant(recovered)
     await engine.beginDispatch(recovered)
-    await engine.claimGrant(project.id, recovered.jobId, grant.nonce)
+    await engine.registerProject(project.id, { repository: checkout.repository, cloudEnvironment: project.id })
+    await engine.claimGrant(project.id, recovered.jobId, grant.nonce, checkout)
     await engine.renewClaim(recovered, 30)
     await pool.query('SELECT pg_sleep(0.08)')
     const afterDispatch = await Promise.all(['blocked-a', 'blocked-b'].map(workerId => engine.claim(project, { workerId })))
@@ -405,7 +448,7 @@ test('updates page by sequence with a byte ceiling and preserve the full backlog
     await engine.lead(project.id, 'approve_plan', { requestId: 'plan', revision: 0, tickets: [item] })
     const claim = await engine.claim(project, { workerId: 'paging' })
     assert.ok(claim)
-    const { token } = await engine.claimGrant(project.id, claim.jobId, await prepare(engine, claim))
+    const { token } = await engine.claimGrant(project.id, claim.jobId, await prepare(engine, claim), checkout)
     for (let sequence = 0; sequence < 13; sequence++) {
       await engine.lead(project.id, 'send_ticket_input', {
         requestId: `input-${sequence}`, ticketId: 'T1', sequence, text: 'a'.repeat(48_000),

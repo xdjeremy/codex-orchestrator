@@ -6,6 +6,7 @@ import { toNodeHandler } from '@modelcontextprotocol/node'
 import { Pool } from 'pg'
 import { z } from 'zod'
 import { Engine, EngineError, leadToolSchemas } from './engine.js'
+import { checkoutSchema } from './domain.js'
 import { Artifacts, maxPatchBytes } from './artifacts.js'
 import { credentialHash, readOwnerSettings, type OwnerSettings } from './pairing.js'
 import { ProjectRegistry } from './registry.js'
@@ -24,6 +25,8 @@ const descriptions: Record<keyof typeof leadToolSchemas, string> = {
 const evidenceSchema = leadToolSchemas.get_review_evidence.extend({
   offset: z.int().nonnegative().default(0), limit: z.int().min(1).max(131072).default(32768),
 })
+const claimIdentity = z.strictObject({ project: z.string(), runId: z.uuid(), nonce: z.string().max(256) })
+const claimBody = z.union([claimIdentity.extend(checkoutSchema.shape), claimIdentity])
 class HttpError extends Error {
   constructor(readonly status: number, message: string) { super(message) }
 }
@@ -58,7 +61,7 @@ function json(res: ServerResponse, status: number, data: unknown) {
 }
 function leadHandler(projectId: string, engine: Engine, artifacts: Artifacts) {
   return toNodeHandler(createMcpHandler(() => {
-    const server = new McpServer({ name: 'rakazo-orchestrator', version: '0.2.0' })
+    const server = new McpServer({ name: 'rakazo-orchestrator', version: '0.3.0' })
     for (const name of Object.keys(leadToolSchemas) as (keyof typeof leadToolSchemas)[]) {
       const schema = name === 'get_review_evidence' ? evidenceSchema : leadToolSchemas[name]
       server.registerTool(name, { description: descriptions[name], inputSchema: schema }, async (args: Record<string, unknown>) => {
@@ -126,8 +129,10 @@ export function makeListeners(pool: Pool, engine: Engine, projects: ApiProject[]
       projectId = project.id
       const op = match[1] as 'claim' | 'updates' | 'ack' | 'decision' | 'result'
       if (op === 'claim') {
-        const body = z.strictObject({ project: z.literal(project.id), runId: z.uuid(), nonce: z.string().max(256) }).parse(await jsonBody(req, 2048))
-        const grant = await engine.claimGrant(project.id, body.runId, body.nonce)
+        const body = claimBody.parse(await jsonBody(req, 2048))
+        if (body.project !== project.id) throw new HttpError(401, 'Invalid worker credential')
+        const { project: _id, runId, nonce, ...checkout } = body
+        const grant = await engine.claimGrant(project.id, runId, nonce, 'repository' in checkout ? checkout : undefined)
         return json(res, 200, { ...grant, repository: project.repository })
       }
       const token = bearer(req)

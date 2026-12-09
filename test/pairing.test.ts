@@ -81,7 +81,7 @@ test('embedded viewer accepts only its parent tool result and sends protocol mes
   for (const id of ['lead', 'worker', 'packet', 'webhook']) assert.equal(field(id).value, '')
 })
 
-test('owner connection pairs one project without exposing raw credentials or granting a pending lead access',
+test('owner pairing immediately enables only that project’s lead and worker credentials',
   { skip: !process.env.PG_TEST_URL }, async t => {
     const pool = new Pool({ connectionString: process.env.PG_TEST_URL })
     const registry = new ProjectRegistry(pool)
@@ -143,15 +143,20 @@ test('owner connection pairs one project without exposing raw credentials or gra
     const forged = await seal({ ...pairing, cloudEnvironment: 'other' }, fingerprint, secret)
     await call('complete_project_pairing', { ...submitted, packet: forged.packet }, true)
     const ready = await call('complete_project_pairing', submitted)
-    assert.equal(JSON.parse(ready).state, 'checking_repository')
+    assert.equal(JSON.parse(ready).state, 'active')
     assert.equal(await call('complete_project_pairing', submitted), ready)
     const other = await seal(pairing, fingerprint, secret)
     await call('complete_project_pairing', { ...submitted, packet: other.packet }, true)
     for (const value of [result.workerKey, result.leadToken, result.packet, secret]) assert(!ready.includes(value))
     const leadHeaders = { authorization: 'Bearer ' + result.leadToken }
     assert.equal((await fetch(base + '/owner/mcp', { headers: leadHeaders })).status, 401)
-    assert.equal((await fetch(base + '/mcp/' + metadata.id, { headers: leadHeaders })).status, 401)
-    assert.equal(await registry.callbackProject(credentialHash(result.workerKey)), null)
+    const lead = await fetch(base + '/mcp/' + metadata.id, {
+      method: 'POST', headers: { ...leadHeaders, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    })
+    assert.equal(lead.status, 200)
+    assert.match(await lead.text(), /approve_plan/)
+    assert.deepEqual(await registry.callbackProject(credentialHash(result.workerKey)), { id: metadata.id, repository: pairing.repository })
     const stored = await pool.query('SELECT webhook_ciphertext FROM rakazo_projects WHERE id=$1', [metadata.id])
     assert.equal(openWebhook(owner.dataKey, metadata.id, stored.rows[0].webhook_ciphertext), secret)
   })

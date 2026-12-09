@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import subprocess
 import sys
@@ -160,8 +161,14 @@ def verify_checkout(root, repository, base_sha, refresh):
           or git("status", "--porcelain=v1", "--untracked-files=all", cwd=root)):
         raise WorkerError("Initial checkout must be clean and match the expected base SHA.")
     pinned = git("show", f"{base_sha}:.rakazo/pstack.lock", cwd=root).decode().strip()
-    if pinned != PSTACK_PIN or not (root / ".agents/skills/poteto-mode/worker.md").is_file():
+    required = {".rakazo/worker.py", ".rakazo/WORKFLOW.md", ".agents/skills/poteto-mode/SKILL.md",
+                ".agents/skills/poteto-mode/worker.md"}
+    tracked = git("ls-tree", "-z", base_sha, "--", *sorted(required), cwd=root)
+    files = {entry.split(b"\t", 1)[1].decode() for entry in tracked.split(b"\0")
+             if entry.startswith((b"100644 blob ", b"100755 blob "))}
+    if pinned != PSTACK_PIN or files != required:
         raise WorkerError("The checkout is missing the pinned pstack worker kit.")
+    return actual
 
 
 def write_state(path, state):
@@ -175,27 +182,44 @@ def valid_token(value):
     return isinstance(value, str) and bool(re.fullmatch(r"[!-~]{1,8192}", value))
 
 
+def claim_token(path, run_id):
+    # Keep the same bootstrap credential if Cloud lost the HTTP response.
+    pending = json.loads(path.read_text()) if path.exists() else {}
+    if pending.get("runId") == run_id:
+        return pending["token"]
+    token = secrets.token_urlsafe(32)
+    write_state(path, {"runId": run_id, "token": token})
+    return token
+
+
 def initialize(args, origin, key, root, path, state):
+    if state and args.base_sha is None and state.get("runId") != args.run_id:
+        raise WorkerError("A fresh ticket needs a new Cloud worktree.")
+    base_sha = args.base_sha or (state or {}).get("baseSha") or git("rev-parse", "HEAD", cwd=root).decode().strip()
     binding = {
         "origin": origin, "project": args.project,
-        "repository": args.repository.lower(), "baseSha": args.base_sha,
+        "repository": args.repository.lower(), "baseSha": base_sha,
     }
     if state and any(state.get(name) != value for name, value in binding.items()):
         raise WorkerError("This worktree already belongs to a different Rakazo run.")
-    verify_checkout(root, args.repository, args.base_sha, refresh=bool(state))
-    data = request(origin, "claim", {
-        "project": args.project, "runId": args.run_id, "nonce": args.nonce,
-    }, key)
+    repository = verify_checkout(root, args.repository, base_sha, refresh=bool(state))
+    body = {"project": args.project, "runId": args.run_id, "nonce": args.nonce}
+    if args.base_sha is None or (state and state.get("reportsCheckout")):
+        body.update(repository=repository, baseSha=base_sha,
+                    clientToken=claim_token(path.with_name("pending-claim.json"), args.run_id))
+    data = request(origin, "claim", body, key)
     if (not isinstance(data.get("repository"), str)
             or data["repository"].lower() != binding["repository"]
-            or data.get("baseSha") != args.base_sha
+            or data.get("baseSha") != base_sha
             or data.get("deliverable") not in ("code", "investigation")
             or not isinstance(data.get("ticketId"), str) or not data["ticketId"]
             or not valid_token(data.get("token"))
+            or ("clientToken" in body and body["clientToken"] != data["token"])
             or (state and data["ticketId"] != state.get("ticketId"))):
         raise WorkerError("Claim returned a different or invalid ticket binding.")
     write_state(path, {**binding, "runId": args.run_id, "ticketId": data["ticketId"],
-                       "token": data["token"], "deliverable": data["deliverable"]})
+                       "token": data["token"], "deliverable": data["deliverable"],
+                       "reportsCheckout": "clientToken" in body})
     safe_print({name: data[name] for name in ("ticketId", "repository", "baseSha", "deliverable")},
                (key, data["token"], args.nonce))
 
@@ -278,8 +302,9 @@ def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     init = sub.add_parser("initialize", help="verify the worktree and claim or refresh the run grant")
-    for name in ("project", "run-id", "nonce", "repository", "base-sha"):
+    for name in ("project", "run-id", "nonce", "repository"):
         init.add_argument("--" + name, required=True)
+    init.add_argument("--base-sha", help="preserve the base recorded for this ticket on earlier turns")
     sub.add_parser("updates", help="read ticket updates")
     ack = sub.add_parser("acknowledge", help="acknowledge a ticket update sequence")
     ack.add_argument("sequence", type=nonnegative)

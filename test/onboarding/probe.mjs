@@ -52,7 +52,7 @@ async function connect(id) {
   await writeFile('/handoff/' + id + '.cloud-key', workerKey)
   await setup('complete_project_pairing', { id, packet })
   const state = await until(() => setup('get_project_setup', { id }), status => (status.project ?? status).state === 'active')
-  assert.equal((state.project ?? state).baseBranch, 'trunk')
+  assert.equal((state.project ?? state).cloudEnvironment, request.cloudEnvironment)
   const lead = (name, args) => call('/mcp/' + id, leadToken, name, args)
   assert.deepEqual(await lead('list_work', {}), { revision: 0, tickets: [] })
   await lead('approve_plan', { revision: 0, requestId: 'test-plan', tickets: [{
@@ -74,6 +74,9 @@ await writeFile('/handoff/alpha.finish', '')
 assert.equal((await until(first.ticket, t => t.status === 'review')).threadId, working.threadId)
 for (const [lead, id] of [[first, 'alpha'], [second, 'bravo']]) {
   const evidence = await lead.evidence()
-  assert.equal(Buffer.from(evidence.patchBase64, 'base64').toString(), 'fixture patch for fixture/' + id)
+  assert.equal(evidence.baseSha, await readFile('/handoff/' + id + '.base', 'utf8'))
+  const patch = Buffer.from(evidence.patchBase64, 'base64')
+  assert.equal(createHash('sha256').update(patch).digest('hex'), evidence.sha256)
+  assert.ok(patch.toString().includes('+Trial for fixture/' + id))
 }
 console.log('Both MCP projects produced separate reviewed artifacts while the first Cloud turn stayed active.')

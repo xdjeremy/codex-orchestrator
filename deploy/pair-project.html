@@ -190,7 +190,7 @@ if (window.parent !== window) {
     } catch { field('error').textContent = 'Paste the public pairing object from prepare_project into this form.'; }
   });
   post({ id: initializeId, method: 'ui/initialize', params: {
-    appInfo: { name: 'rakazo-project-pairing', version: '0.2.0' },
+    appInfo: { name: 'rakazo-project-pairing', version: '0.3.0' },
     appCapabilities: { availableDisplayModes: ['inline'] }, protocolVersion: protocol,
   } });
 }

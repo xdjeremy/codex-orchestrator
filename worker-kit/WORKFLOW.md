@@ -5,8 +5,8 @@ The operator’s task and the repository’s AGENTS.md guide the work. Read
 Use the repository’s pstack role and workflow guidance where it applies.
 For this ticket, this workflow overrides pstack’s default question and PR
 instructions. Submit blocking questions through the `decision` command.
-Hand off the exact patch or findings through `result`. All GitHub writes
-belong to the orchestrator and operator. Keep your work in the checkout.
+Keep your work in the checkout and hand off the exact patch or findings
+through `result` for review.
 
 The saved Codex Cloud environment needs Python 3.8+, Git, and access to the
 Rakazo HTTPS host on port 443. Configure `RAKAZO_WORKER_ORIGIN` as an
@@ -15,8 +15,10 @@ only on that hostname. The Cloud proxy substitutes the secret for the
 placeholder in the authenticated HTTPS request.
 
 1. Run the launch prompt’s initialization command from the checkout.
-   It verifies the GitHub remote, expected base commit, clean initial
-   worktree, and pinned skills before claiming the run.
+   On a fresh ticket it verifies the GitHub remote, clean initial worktree,
+   and pinned skills, then reports the checkout’s actual HEAD commit to the
+   orchestrator. That commit stays the base of every patch on this ticket.
+   On a follow-up it verifies the saved base and keeps existing edits.
 2. Run `python3 .rakazo/worker.py updates` at the start of each turn and
    before submitting work. Apply the ticket instructions through the
    latest sequence you have addressed. Use

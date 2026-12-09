@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -22,7 +23,7 @@ class UpdaterTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.state = Path(temporary.name).resolve()
         self.old, self.new = MagicMock(), MagicMock()
-        for release, name in [(self.old, "v0.1.0"), (self.new, "v0.2.0")]:
+        for release, name in [(self.old, "v0.2.0"), (self.new, "v0.3.0")]:
             release.state = self.state
             release.release = self.state / "releases" / name
             release.release.mkdir(parents=True)
@@ -72,9 +73,12 @@ class UpdaterTest(unittest.TestCase):
         deployed_launcher = str(self.old.release / "scripts/rakazo-orch")
         with patch.object(updater.sys, "argv", command), patch.object(updater, "__file__", deployed_launcher), \
                 patch.object(updater, "claim_installation"), patch.object(updater.Deployment, "configure") as configure, \
-                patch.object(updater.Deployment, "compose", side_effect=AssertionError("unexpected container change")):
+                patch.object(updater.Deployment, "compose", side_effect=AssertionError("unexpected container change")), \
+                contextlib.redirect_stdout(io.StringIO()) as guidance:
             updater.main()
         configure.assert_called_once_with("--check")
+        self.assertIn("Cloud environment in ChatGPT", guidance.getvalue())
+        self.assertIn("Rakazo owner bot", guidance.getvalue())
         self.assertFalse(self.file.exists())
 
     def test_release_rejects_corruption_and_escaping_paths(self):

@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from 'pg'
 import { z } from 'zod'
 import { transaction } from './db.js'
 import {
-  callbackSchemas, leadToolSchemas, projectBindingSchema, projectSchema, reconcileDispatchSchema, sha, threadIdSchema,
+  callbackSchemas, checkoutSchema, leadToolSchemas, projectBindingSchema, projectSchema, reconcileDispatchSchema, threadIdSchema,
   type CallbackOperation, type Claim, type ClaimIdentity, type Job, type OutboxItem,
   type ProjectBinding, type ProjectState, type Settled, type StoredResult, type StoredTicket, type Ticket,
 } from './domain.js'
@@ -336,14 +336,10 @@ export class Engine {
     })
   }
 
-  async recordPrepared(claim: ClaimIdentity, { baseSha }: {baseSha: string}): Promise<void> {
-    sha.parse(baseSha)
+  async recordPrepared(claim: ClaimIdentity): Promise<void> {
     await this.mutate(claim.projectId, (state, _client, now) => {
-      const { ticket, job } = activeJob(state, claim, now)
-      if (ticket.baseSha && ticket.baseSha !== baseSha) conflict('A different base was already pinned to this ticket')
-      ticket.baseSha = baseSha
-      if (job.phase.kind === 'claimed') job.phase = { kind: 'prepared', baseSha }
-      else if (job.phase.baseSha !== baseSha) conflict('A different base was already pinned to this run')
+      const { job } = activeJob(state, claim, now)
+      if (job.phase.kind === 'claimed') job.phase = { kind: 'prepared' }
     })
   }
 
@@ -356,7 +352,7 @@ export class Engine {
         ticket.status = 'queued'
         return false
       }
-      job.phase = { kind: 'dispatching', baseSha: job.phase.baseSha }
+      job.phase = { kind: 'dispatching' }
       return true
     })
   }
@@ -419,7 +415,8 @@ export class Engine {
           delete ticket.detail
           return
         } else if (settled.outcome === 'completed' && latest?.runId !== job.id) {
-          ticket.detail = 'Cloud completed without an accepted result'
+          ticket.detail = ticket.baseSha ? 'Cloud completed without an accepted result' :
+            'Cloud completed before reporting a checkout. Check the saved environment, current .rakazo worker kit and callback credentials.'
         }
       }
       enqueue(state, ticket, 'attention', ticket.detail, now)
@@ -442,13 +439,24 @@ export class Engine {
     })
   }
 
-  async claimGrant(projectId: string, runId: string, nonce: string): Promise<{ token: string; ticketId: string; baseSha: string; deliverable: 'code' | 'investigation' }> {
+  async claimGrant(projectId: string, runId: string, nonce: string, reported?: z.input<typeof checkoutSchema>) {
+    const checkout = reported && checkoutSchema.parse(reported)
     return this.mutate(projectId, async (state, client, now) => {
-      const grant = await this.validGrant(client, state, now, projectId, 'nonce', nonce)
-      if (runId !== grant.job.id) throw new EngineError('unauthorized', 'Grant is invalid or expired')
-      const token = randomBytes(32).toString('base64url')
+      const { ticket, job } = await this.validGrant(client, state, now, projectId, 'nonce', nonce, checkout?.clientToken)
+      if (runId !== job.id) throw new EngineError('unauthorized', 'Grant is invalid or expired')
+      if (checkout) {
+        const { rows } = await client.query<{repository: string | null}>(
+          "SELECT lower(binding->>'repository') AS repository FROM rakazo_projects WHERE id=$1", [projectId])
+        if (rows[0]?.repository !== checkout.repository) conflict('Cloud checkout belongs to a different repository')
+        if (ticket.baseSha && ticket.baseSha !== checkout.baseSha) conflict('Cloud checkout differs from the pinned ticket base')
+        ticket.repository = checkout.repository
+        ticket.baseSha = checkout.baseSha
+      }
+      // A v0.2 helper can resume work with the base already recorded on the ticket.
+      if (!ticket.baseSha) conflict('Install the current worker kit so Cloud can report its checkout')
+      const token = checkout?.clientToken ?? randomBytes(32).toString('base64url')
       await client.query('UPDATE rakazo_grants SET token_digest = $2 WHERE nonce_digest = $1', [digest(nonce), digest(token)])
-      return { token, ticketId: grant.ticket.id, baseSha: grant.phase.baseSha, deliverable: grant.ticket.deliverable }
+      return { token, ticketId: ticket.id, baseSha: ticket.baseSha, deliverable: ticket.deliverable }
     })
   }
 
@@ -458,20 +466,22 @@ export class Engine {
     })
   }
 
-  private async validGrant(client: PoolClient, state: ProjectState, now: Date, projectId: string, kind: 'nonce' | 'token', secret: string) {
+  private async validGrant(client: PoolClient, state: ProjectState, now: Date, projectId: string, kind: 'nonce' | 'token', secret: string, retryToken?: string) {
     const unauthorized = () => new EngineError('unauthorized', 'Grant is invalid or expired')
     if (!/^[A-Za-z0-9_-]{43}$/.test(secret)) throw unauthorized()
     const query = kind === 'nonce'
-      ? 'SELECT ticket_id, job_id, lease_token FROM rakazo_grants WHERE project_id = $1 AND nonce_digest = $2 AND token_digest IS NULL AND expires_at > $3'
+      ? 'SELECT ticket_id, job_id, lease_token FROM rakazo_grants WHERE project_id = $1 AND nonce_digest = $2 AND (token_digest IS NULL OR token_digest = $4) AND expires_at > $3'
       : 'SELECT ticket_id, job_id, lease_token FROM rakazo_grants WHERE project_id = $1 AND token_digest = $2 AND expires_at > $3'
-    const { rows } = await client.query(query, [projectId, digest(secret), now])
+    const params = [projectId, digest(secret), now]
+    if (kind === 'nonce') params.push(retryToken ? digest(retryToken) : '')
+    const { rows } = await client.query(query, params)
     const grant = z.object({ ticket_id: z.string(), job_id: z.uuid(), lease_token: z.uuid() }).safeParse(rows[0])
     if (!grant.success) throw unauthorized()
     const ticket = state.tickets.find(ticket => ticket.id === grant.data.ticket_id)
     const job = ticket?.job
     if (!ticket || !job || job.id !== grant.data.job_id || job.leaseToken !== grant.data.lease_token ||
       Date.parse(job.expiresAt) <= now.getTime() || job.phase.kind !== 'dispatching') throw unauthorized()
-    return { ticket, job, phase: job.phase }
+    return { ticket, job }
   }
 
   async callback(
@@ -479,7 +489,7 @@ export class Engine {
     persistResult?: () => Promise<void>,
   ): Promise<unknown> {
     return this.mutate(projectId, async (state, client, now) => {
-      const { ticket, job, phase } = await this.validGrant(client, state, now, projectId, 'token', token)
+      const { ticket, job } = await this.validGrant(client, state, now, projectId, 'token', token)
       const latestSequence = currentSequence(ticket)
       switch (operation) {
         case 'updates': {
@@ -524,7 +534,7 @@ export class Engine {
           if (result.bytes === 0 && ticket.deliverable !== 'investigation') {
             throw new EngineError('invalid', 'A code result requires a nonempty patch')
           }
-          if (result.baseSha !== phase.baseSha) conflict('Result base does not match the prepared run')
+          if (result.baseSha !== ticket.baseSha) conflict('Result base does not match the pinned ticket base')
           if (result.addressedSequence !== latestSequence || job.acknowledgedSequence < latestSequence) {
             conflict('Result has not addressed all current ticket input')
           }
@@ -538,7 +548,7 @@ export class Engine {
           }
           if (persistResult) await persistResult()
           ticket.revision++
-          const accepted = { ...result, revision: ticket.revision, runId: job.id, createdAt: now.toISOString() }
+          const accepted = { ...result, repository: ticket.repository, revision: ticket.revision, runId: job.id, createdAt: now.toISOString() }
           await client.query(
             'INSERT INTO rakazo_result_checks (project_id, ticket_id, revision, checks) VALUES ($1, $2, $3, $4)',
             [projectId, ticket.id, accepted.revision, checks],

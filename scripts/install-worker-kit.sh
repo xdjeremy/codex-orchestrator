@@ -45,6 +45,9 @@ check_destination() {
     if [ ! -L "$existing" ]; then
         if [ -d "$1" ] && [ -d "$existing" ] && diff -qr "$1" "$existing" >/dev/null 2>&1; then return; fi
         if [ -f "$1" ] && [ -f "$existing" ] && cmp -s "$1" "$existing"; then return; fi
+        # Permit only the known unmodified v0.1.0/v0.2.0 release file to be upgraded.
+        if [ -n "${3:-}" ] && [ -f "$existing" ] &&
+            [ "$(git -C "$temp/upstream" hash-object --no-filters "$existing")" = "$3" ]; then return; fi
     fi
     echo "Existing file or skill differs from pinned kit: $existing" >&2
     exit 1
@@ -54,8 +57,8 @@ check_destination() {
 for skill in "$upstream/skills/"*; do
     check_destination "$skill" "$target/.agents/skills/$(basename "$skill")"
 done
-check_destination "$source_kit/worker.py" "$target/.rakazo/worker.py"
-check_destination "$source_kit/WORKFLOW.md" "$target/.rakazo/WORKFLOW.md"
+check_destination "$source_kit/worker.py" "$target/.rakazo/worker.py" bde8c89046a15cc563441885563f884826d8126e
+check_destination "$source_kit/WORKFLOW.md" "$target/.rakazo/WORKFLOW.md" 1b090ffb5ce2fcee5e333c86baa1e06120f68ea1
 check_destination "$upstream/LICENSE" "$target/.rakazo/pstack.LICENSE"
 check_destination "$temp/pstack.lock" "$target/.rakazo/pstack.lock"
 check_destination "$temp/pstack.PROVENANCE" "$target/.rakazo/pstack.PROVENANCE"
@@ -67,8 +70,11 @@ copy_missing() {
 for skill in "$upstream/skills/"*; do
     copy_missing "$skill" "$target/.agents/skills/$(basename "$skill")"
 done
-copy_missing "$source_kit/worker.py" "$target/.rakazo/worker.py"
-copy_missing "$source_kit/WORKFLOW.md" "$target/.rakazo/WORKFLOW.md"
+for name in worker.py WORKFLOW.md; do
+    if ! cmp -s "$source_kit/$name" "$target/.rakazo/$name"; then
+        cp "$source_kit/$name" "$target/.rakazo/$name"
+    fi
+done
 copy_missing "$upstream/LICENSE" "$target/.rakazo/pstack.LICENSE"
 copy_missing "$temp/pstack.lock" "$target/.rakazo/pstack.lock"
 copy_missing "$temp/pstack.PROVENANCE" "$target/.rakazo/pstack.PROVENANCE"

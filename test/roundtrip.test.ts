@@ -25,7 +25,7 @@ test('legacy MCP lead, worker-only listener and PostgreSQL withstand a late corr
   const tmp = await mkdtemp(join(tmpdir(), 'rakazo-artifacts-'))
   const engine = new Engine(pool)
   const project = { id: 'smoke-' + randomUUID(), repository: 'test/demo', baseBranch: 'main', maxConcurrent: 1,
-    githubAppId: '1', githubInstallationId: '2', cloudEnvironment: 'env_fixture', rakazoWebhookUrl: 'https://example.org/api/v1/bots/lead/webhook',
+    cloudEnvironment: 'env_fixture', rakazoWebhookUrl: 'https://example.org/api/v1/bots/lead/webhook',
     leadToken: randomUUID(), workerKey: randomUUID() }
   const other = { ...project, id: 'other-' + randomUUID(), leadToken: randomUUID(), workerKey: randomUUID() }
   const { api, callbacks } = makeListeners(pool, engine, [project, other], new Artifacts(tmp))
@@ -38,8 +38,9 @@ test('legacy MCP lead, worker-only listener and PostgreSQL withstand a late corr
     await rm(tmp, { recursive: true })
   })
   await migrate(pool)
-  await engine.registerProject(project.id)
-  await engine.registerProject(other.id)
+  for (const p of [project, other]) {
+    await engine.registerProject(p.id, { repository: p.repository, cloudEnvironment: p.cloudEnvironment })
+  }
   const lead = await listen(api)
   const callback = await listen(callbacks)
   const base = 'a'.repeat(40)
@@ -73,7 +74,7 @@ test('legacy MCP lead, worker-only listener and PostgreSQL withstand a late corr
     const claim = await restarted.claim(project, { workerId: 'process-' + step })
     assert.equal(claim?.ticket.id, 'A')
     assert(claim)
-    await executeClaim(restarted, project, claim, async () => { assert.equal(step, 0); return base }, async input => {
+    await executeClaim(restarted, project, claim, async input => {
       launches++
       assert.equal(input.threadId, step ? thread : undefined)
       await input.onThread(thread)
@@ -81,7 +82,14 @@ test('legacy MCP lead, worker-only listener and PostgreSQL withstand a late corr
       assert(nonce)
       const exchange = { project: project.id, runId: claim.jobId, nonce }
       assert.notEqual((await post('claim', exchange, '', other.workerKey)).status, 200)
-      const claimed = await post('claim', exchange)
+      if (!step) {
+        assert.doesNotMatch(input.prompt, /--base-sha /)
+        assert.equal((await post('claim', exchange)).status, 409)
+        assert.equal((await post('claim', { ...exchange, repository: 'test/foreign', baseSha: base })).status, 409)
+      } else {
+        assert.ok(input.prompt.includes('--base-sha ' + base))
+      }
+      const claimed = await post('claim', { ...exchange, repository: project.repository, baseSha: base })
       assert.equal(claimed.status, 200)
       const { token } = await claimed.json() as { token: string }
       assert.equal((await post('updates', {}, token, other.workerKey)).status, 401)
@@ -111,6 +119,8 @@ test('legacy MCP lead, worker-only listener and PostgreSQL withstand a late corr
   }
   assert.equal(launches, 3)
   const evidence = await call('get_review_evidence', { ticketId: 'A' })
+  assert.equal(evidence.baseSha, base)
+  assert.equal(evidence.repository, project.repository)
   assert.equal(evidence.sha256, sha256)
   assert.equal(evidence.patchBase64, patch.toString('base64'))
   assert.equal(evidence.checks, 'fixture exit 0')

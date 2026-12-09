@@ -52,15 +52,12 @@ def allow_docker_desktop(state):
 def configure_project(state):
     tool = load(ROOT / "deploy/project_setup.py")
     project = json.loads((ROOT / "config/projects.example.json").read_text())[0]
-    project["id"] = "trial"
+    project.update(id="trial", githubAppId="123456", githubInstallationId="42", baseBranch="main")
     project["rakazoWebhookUrl"] = "https://example.invalid/api/v1/bots/trial/webhook"
     key = subprocess.check_output(["openssl", "genrsa", "2048"], text=True).strip()
     credentials = {name: secrets.token_hex(32) for name in ("webhook-secret", "lead-token", "worker-key")}
     credentials["github.pem"] = key
-    with patch("builtins.input", return_value="trial"), patch.object(tool, "ask_project", return_value={
-        "project": project, "credentials": credentials,
-    }):
-        tool.setup(state)
+    (state / ".pending-project.json").write_text(json.dumps({"project": project, "credentials": credentials}))
     tool.install_setup(state)
     allow_docker_desktop(state)
 
@@ -141,8 +138,6 @@ def exercise_live_onboarding(work, assets):
     handoff = work / "handoff"
     handoff.mkdir()
     handoff.chmod(0o777)  # Private fixture-only handoff inside the temporary directory.
-    pem = work / "github-fixture.pem"
-    pem.write_bytes(subprocess.check_output(["openssl", "genrsa", "2048"]))
     volumes = [f"{fixture}:/fixture:ro", f"{handoff}:/handoff"]
     isolation = work / "hot-isolation.yaml"
     isolation.write_text("services:\n  orchestrator-api:\n    ports: !reset []\n    volumes: " + json.dumps(volumes)
@@ -163,12 +158,13 @@ def exercise_live_onboarding(work, assets):
 
         def enter_infrastructure(_deployment, *args):
             subprocess.run([sys.executable, release / "deploy/project_setup.py", state, *args], check=True,
-                           input=f"https://fixture.invalid\n123456\n42\n{pem}\n", text=True)
+                           input="https://fixture.invalid\n", text=True)
             allow_docker_desktop(state)
 
         with patch.object(cli.Deployment, "configure", enter_infrastructure):
             run_cli(cli, state, "install", VERSIONS[0])
         assert json.loads((state / "config/projects.json").read_text()) == []
+        assert not list((state / "secrets").rglob("github*"))
 
         def process_ids():
             ids = managed.compose("ps", "-q", *cli.SERVICES, text=True, stdout=subprocess.PIPE).stdout.split()
@@ -179,7 +175,8 @@ def exercise_live_onboarding(work, assets):
         managed.compose("exec", "-T", "orchestrator-api", "node", "/fixture/probe.mjs")
         assert process_ids() == before
         assert json.loads((state / "config/projects.json").read_text()) == []
-        print("Zero-project install and two live onboardings passed without restarting either service.")
+        assert not (handoff / "unexpected-github-request").exists()
+        print("Zero-project install and two pairings passed without GitHub access or a service restart.")
 
 
 def main():

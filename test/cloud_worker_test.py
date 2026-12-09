@@ -33,6 +33,9 @@ class WorkerTest(unittest.TestCase):
         self.git("config", "user.name", "Fixture")
         self.git("remote", "add", "origin", "git@github.com:fictional/repo.git")
         self.write(".rakazo/pstack.lock", worker.PSTACK_PIN.encode())
+        self.write(".rakazo/worker.py", b"fixture\n")
+        self.write(".rakazo/WORKFLOW.md", b"fixture\n")
+        self.write(".agents/skills/poteto-mode/SKILL.md", b"fixture\n")
         self.write(".agents/skills/poteto-mode/worker.md", b"fixture\n")
         self.write(".gitignore", b"scratch\n")
         self.write("stage.txt", b"baseline\n")
@@ -79,6 +82,43 @@ class WorkerTest(unittest.TestCase):
             "initialize", "--project", "example", "--run-id", run_id,
             "--nonce", nonce or self.nonce, "--repository", self.owner, "--base-sha", self.base,
         )
+
+    def fresh(self):
+        return self.run_worker("initialize", "--project", "example", "--run-id", "fresh-run",
+                               "--nonce", self.nonce, "--repository", self.owner)
+
+    def test_fresh_claim_reports_checkout_and_retries_after_lost_response(self):
+        def reply(origin, route, body, key):
+            return self.claim(token=body["clientToken"])
+        with patch.object(worker, "request", side_effect=worker.WorkerError("lost response")) as lost:
+            with self.assertRaisesRegex(worker.WorkerError, "lost response"):
+                self.fresh()
+        with patch.object(worker, "request", side_effect=reply) as response:
+            status, output = self.fresh()
+        self.assertEqual(status, 0)
+        claim = response.call_args.args[2]
+        self.assertEqual(claim, lost.call_args.args[2])
+        self.assertEqual((claim["repository"], claim["baseSha"]), (self.owner, self.base))
+        self.assertNotIn(claim["clientToken"], output)
+        self.write("continued-work", b"subsequent turn\n")
+        self.git("add", "continued-work")
+        self.git("commit", "-qm", "work inside Cloud")
+        with patch.object(worker, "request", side_effect=reply) as resumed:
+            self.initialize(nonce="next", run_id="next")
+        self.assertEqual(resumed.call_args.args[2]["baseSha"], self.base)
+        self.assertNotEqual(resumed.call_args.args[2]["clientToken"], claim["clientToken"])
+
+    def test_fresh_claim_checks_repository_and_kit_before_contacting_rakazo(self):
+        with patch.object(worker, "request") as request:
+            self.git("remote", "set-url", "origin", "https://github.com/unexpected/repository")
+            with self.assertRaisesRegex(worker.WorkerError, "origin is different"):
+                self.fresh()
+            self.git("remote", "set-url", "origin", "https://github.com/" + self.owner)
+            self.git("rm", ".agents/skills/poteto-mode/SKILL.md")
+            self.git("commit", "-qm", "incomplete kit")
+            with self.assertRaisesRegex(worker.WorkerError, "missing the pinned"):
+                self.fresh()
+            request.assert_not_called()
 
     def run_worker(self, *argv, origin=None):
         output = io.StringIO()

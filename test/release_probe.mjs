@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises'
 import { Pool } from 'pg'
 import { Artifacts } from './dist/artifacts.js'
 import { Engine } from './dist/engine.js'
+import { apiProjects } from './dist/config.js'
 
 const project = 'trial'
 if (process.argv[2] === 'seed') {
@@ -20,11 +21,17 @@ if (process.argv[2] === 'seed') {
     for (const id of ['WAIT', 'PATCH']) {
       const claim = await engine.claim({ id: project, maxConcurrent: 1 }, { workerId: 'fixture' })
       assert.equal(claim?.ticket.id, id)
-      await engine.recordPrepared(claim, { baseSha })
+      await engine.recordPrepared(claim)
       const { nonce } = await engine.issueGrant(claim)
       assert.ok(await engine.beginDispatch(claim))
       await engine.recordThread(claim, { threadId: randomUUID() })
-      const { token } = await engine.claimGrant(project, claim.jobId, nonce)
+      const { workerKey, repository } = apiProjects().find(p => p.id === project)
+      const response = await fetch('http://127.0.0.1:8787/orchestrator/worker/v1/claim', {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-orchestrator-project-key': workerKey },
+        body: JSON.stringify({ project, runId: claim.jobId, nonce, repository, baseSha }),
+      })
+      assert.equal(response.status, 200)
+      const { token } = await response.json()
       if (id === 'WAIT') {
         await engine.callback(project, token, 'decision', { questionId: 'q', question: 'Which wording?' })
       } else {
