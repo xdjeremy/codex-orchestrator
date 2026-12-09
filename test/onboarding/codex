@@ -1,0 +1,5 @@
+#!/bin/sh
+if [ "$1" = exec ]; then
+  exec node /fixture/cloud.mjs "$@"
+fi
+exec /usr/local/bin/codex "$@"

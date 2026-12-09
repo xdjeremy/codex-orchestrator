@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; connect-src 'none'">
+<title>Pair a Rakazo project</title>
+<style>
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+body { max-width: 42rem; margin: 3rem auto; padding: 0 1.25rem 3rem; line-height: 1.55; }
+h1 { font-size: 2rem; letter-spacing: -.035em; margin-bottom: .25rem; }
+h2 { margin: 1.75rem 0 .6rem; font-size: 1.25rem; }
+label { display: block; margin-top: 1.1rem; font-weight: 650; }
+input, textarea { display: block; box-sizing: border-box; width: 100%; margin-top: .35rem; padding: .65rem; font: .95rem ui-monospace, monospace; border: 1px solid GrayText; border-radius: .3rem; }
+button { font: inherit; padding: .45rem .9rem; margin: .5rem 0; cursor: pointer; }
+button:disabled { cursor: default; }
+fieldset { border: 0; padding: 0; margin: 0; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; border-left: .2rem solid GrayText; padding: .5rem .8rem; }
+[role="alert"] { font-weight: 650; }
+</style>
+</head>
+<body>
+<main>
+<h1>Pair a Rakazo project</h1>
+<p>Check the project details and verify the installation fingerprint. This form makes no network requests. Keep it open until you have saved the two credentials and the sealed packet.</p>
+<form id="pairForm" autocomplete="off">
+<fieldset id="entry">
+<label for="pairing">Public pairing JSON from the owner's prepare_project tool</label>
+<textarea id="pairing" rows="4" required spellcheck="false"></textarea>
+<pre id="details" hidden></pre>
+<label for="fingerprint">Trusted installation fingerprint</label>
+<p>Use the SHA-256 fingerprint you saved from the VPS installer. Obtain it independently of the pairing JSON and chat.</p>
+<input id="fingerprint" required pattern="[a-fA-F0-9]{64}" maxlength="64" spellcheck="false">
+<label for="webhook">Rakazo webhook signing secret for this bot</label>
+<input id="webhook" type="password" required minlength="24" maxlength="1024" autocomplete="off">
+<button type="submit">Generate credentials for this project</button>
+</fieldset>
+</form>
+<p id="error" role="alert"></p>
+<section id="results" hidden>
+<h2>Connect your lead and Cloud environment</h2>
+<p>Save the credentials in your password manager. Put each value in its named secret field. Only the sealed packet goes in the owner's chat.</p>
+<label for="lead">Rakazo MCP bearer token</label>
+<pre id="leadUrl"></pre>
+<input id="lead" type="password" readonly autocomplete="off"><button type="button" data-for="lead">Copy lead token</button> <button type="button" data-show="lead">Show lead token</button>
+<label for="worker">Codex Cloud HTTP network secret · RAKAZO_WORKER_SECRET</label>
+<p>Restrict the secret to the existing Rakazo HTTPS hostname.</p>
+<input id="worker" type="password" readonly autocomplete="off"><button type="button" data-for="worker">Copy Cloud secret</button> <button type="button" data-show="worker">Show Cloud secret</button>
+<label for="packet">Sealed packet for complete_project_pairing</label>
+<textarea id="packet" rows="3" readonly spellcheck="false"></textarea><button type="button" data-for="packet">Copy sealed packet</button>
+<p id="copied" role="status"></p>
+<p>For a retry, reuse this packet. After pairing, the project keeps the credentials from the accepted packet.</p>
+</section>
+</main>
+<script>
+function decodePairing(value) {
+  const {id, repository, cloudEnvironment, maxConcurrent, rakazoWebhookUrl, challenge, publicKey} = value;
+  if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(id) ||
+      ![repository, cloudEnvironment, rakazoWebhookUrl, challenge, publicKey].every(s => typeof s === 'string' && s.length > 0) ||
+      !Number.isInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 32) {
+    throw new Error('Paste the pairing object returned by prepare_project.');
+  }
+  return {id, repository, cloudEnvironment, maxConcurrent, rakazoWebhookUrl, challenge, publicKey};
+}
+function hex(bytes) { return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join(''); }
+function base64url(bytes) { return btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+
+async function sealCredentials(pairing, trustedFingerprint, webhookSecret) {
+  const {publicKey, ...metadata} = decodePairing(pairing);
+  if (!globalThis.crypto?.subtle) throw new Error('Open this file locally in a browser with Web Crypto support.');
+  const spki = Uint8Array.from(atob(publicKey), char => char.charCodeAt(0));
+  const fp = hex(await crypto.subtle.digest('SHA-256', spki));
+  if (fp !== trustedFingerprint.trim().toLowerCase()) throw new Error('The public key does not match the fingerprint from your installer.');
+  if (webhookSecret.trim().length < 24 || webhookSecret !== webhookSecret.trim() || webhookSecret.length > 1024)
+    throw new Error('Use the signing secret exactly as issued by the Rakazo webhook routine.');
+  const rsa = await crypto.subtle.importKey('spki', spki, {name: 'RSA-OAEP', hash: 'SHA-256'}, false, ['wrapKey']);
+  const aes = await crypto.subtle.generateKey({name: 'AES-GCM', length: 256}, true, ['encrypt']);
+  const leadToken = hex(crypto.getRandomValues(new Uint8Array(32)));
+  const workerKey = hex(crypto.getRandomValues(new Uint8Array(32)));
+  const utf8 = new TextEncoder();
+  const leadHash = hex(await crypto.subtle.digest('SHA-256', utf8.encode(leadToken)));
+  const workerHash = hex(await crypto.subtle.digest('SHA-256', utf8.encode(workerKey)));
+  const payload = JSON.stringify({...metadata, leadHash, workerHash, webhookSecret});
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = await crypto.subtle.encrypt({name: 'AES-GCM', iv, additionalData: utf8.encode('rakazo-pairing/v1')}, aes, utf8.encode(payload));
+  const wrapped = await crypto.subtle.wrapKey('raw', aes, rsa, {name: 'RSA-OAEP'});
+  return {leadToken, workerKey, packet: ['v1', base64url(wrapped), base64url(iv), base64url(sealed)].join('.')};
+}
+</script>
+<script>
+const field = id => document.getElementById(id);
+function readPairing() { return decodePairing(JSON.parse(field('pairing').value)); }
+field('pairing').addEventListener('input', () => {
+  field('details').hidden = true;
+  try {
+    const p = readPairing();
+    field('details').textContent = [p.id, p.repository, 'Cloud environment: ' + p.cloudEnvironment, 'Webhook: ' + p.rakazoWebhookUrl].join('\n');
+    field('details').hidden = false;
+  } catch { /* Wait until the complete JSON is pasted. */ }
+});
+field('pairForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  field('error').textContent = '';
+  field('entry').disabled = true;
+  try {
+    const p = readPairing();
+    const result = await sealCredentials(p, field('fingerprint').value, field('webhook').value);
+    field('lead').value = result.leadToken;
+    field('worker').value = result.workerKey;
+    field('packet').value = result.packet;
+    field('leadUrl').textContent = 'http://orchestrator-api:8080/mcp/' + p.id;
+    field('webhook').value = '';
+    field('results').hidden = false;
+    field('results').scrollIntoView();
+  } catch (error) {
+    field('entry').disabled = false;
+    field('error').textContent = error instanceof SyntaxError ? 'Paste valid pairing JSON from prepare_project.' : error.message;
+  }
+});
+for (const button of document.querySelectorAll('[data-for]')) {
+  button.addEventListener('click', async () => {
+    const input = field(button.dataset.for);
+    try {
+      await navigator.clipboard.writeText(input.value);
+      field('copied').textContent = button.textContent.replace('Copy ', 'Copied ') + '.';
+    } catch {
+      if (input.type === 'password') {
+        field('copied').textContent = 'Clipboard access is unavailable. Choose Show, select the value and copy it manually.';
+      } else {
+        input.focus();
+        input.select();
+        field('copied').textContent = 'Value selected. Use your keyboard copy shortcut or touch menu.';
+      }
+    }
+  });
+}
+for (const button of document.querySelectorAll('[data-show]')) {
+  button.addEventListener('click', () => {
+    const input = field(button.dataset.show);
+    const reveal = input.type === 'password';
+    input.type = reveal ? 'text' : 'password';
+    button.textContent = (reveal ? 'Hide ' : 'Show ') + (input.id === 'lead' ? 'lead token' : 'Cloud secret');
+    if (reveal) { input.focus(); input.select(); }
+  });
+}
+
+</script>
+<script>
+// Rakazo's sandbox has an opaque origin. Only accept JSON-RPC from the viewer window
+// that directly embeds this document. The form sends protocol acknowledgements only.
+if (window.parent !== window) {
+  const host = window.parent;
+  const initializeId = 'pair-project-initialize';
+  const protocol = '2026-01-26';
+  let initialized = false;
+  let received = false;
+  function post(message) { host.postMessage({ jsonrpc: '2.0', ...message }, '*'); }
+  window.addEventListener('message', event => {
+    const m = event.data;
+    if (event.source !== host || !m || m.jsonrpc !== '2.0') return;
+    if (!initialized && m.id === initializeId && !m.method && m.result?.protocolVersion === protocol) {
+      initialized = true;
+      post({ method: 'ui/notifications/initialized', params: {} });
+      post({ method: 'ui/notifications/size-changed', params: { height: 620 } });
+      return;
+    }
+    if (!initialized) return;
+    if (m.method === 'ui/resource-teardown' && (typeof m.id === 'string' || typeof m.id === 'number')) {
+      for (const id of ['webhook', 'lead', 'worker', 'packet']) field(id).value = '';
+      field('results').hidden = true;
+      field('entry').disabled = true;
+      post({ id: m.id, result: {} });
+      return;
+    }
+    if (received || m.method !== 'ui/notifications/tool-result' || m.id !== undefined || !Array.isArray(m.params?.content)) return;
+    try {
+      const text = m.params.content.find(item => item?.type === 'text')?.text;
+      if (typeof text !== 'string' || text.length > 20000) return;
+      const envelope = JSON.parse(text);
+      if (!envelope.pairing && envelope.project?.state) {
+        field('pairForm').hidden = true;
+        field('error').textContent = 'Project registration state: ' + envelope.project.state + '.';
+      } else {
+        const pairing = decodePairing(envelope.pairing);
+        field('pairing').value = JSON.stringify(pairing);
+        field('pairing').readOnly = true;
+        field('pairing').dispatchEvent(new Event('input'));
+      }
+      received = true;
+    } catch { field('error').textContent = 'Paste the public pairing object from prepare_project into this form.'; }
+  });
+  post({ id: initializeId, method: 'ui/initialize', params: {
+    appInfo: { name: 'rakazo-project-pairing', version: '0.2.0' },
+    appCapabilities: { availableDisplayModes: ['inline'] }, protocolVersion: protocol,
+  } });
+}
+</script>
+</body>
+</html>

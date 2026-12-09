@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -106,6 +107,89 @@ class ProjectSetupTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "original configuration"):
             self.register()
         self.assertEqual("from previous installation", stale.read_text())
+
+    def install_empty(self):
+        with patch("builtins.input", side_effect=["https://rakazo.example/", "123", "456", str(self.key)]):
+            wizard.install_setup(self.state)
+
+    def test_install_starts_empty_and_preserves_installation_keys_on_retry(self):
+        self.install_empty()
+        api = self.state / "secrets/api/_onboarding"
+        worker = self.state / "secrets/worker/_onboarding"
+        original = {file: file.read_bytes() for file in self.state.rglob("*") if file.is_file()}
+        self.assertEqual(wizard.load_projects(self.state), [])
+        self.assertEqual(json.loads((worker / "github-profile.json").read_text()),
+                         {"githubAppId": "123", "githubInstallationId": "456"})
+        self.assertEqual((api / "origin").read_text().strip(), "https://rakazo.example")
+        self.assertEqual((api / "data-key").read_bytes(), (worker / "data-key").read_bytes())
+        self.assertFalse((api / "github.pem").exists())
+        self.assertFalse((worker / "owner-token").exists())
+        with patch("builtins.input", side_effect=AssertionError("unexpected prompt")), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            wizard.install_setup(self.state)
+            wizard.install_setup(self.state, check=True)
+        self.assertIn((self.state / "onboarding.ready").read_text().strip(), stdout.getvalue())
+        self.assertNotIn((api / "owner-token").read_text().strip(), stdout.getvalue())
+        self.assertNotIn((api / "data-key").read_text().strip(), stdout.getvalue())
+        self.assertEqual(original, {file: file.read_bytes() for file in original})
+        (api / "data-key").unlink()
+        with self.assertRaisesRegex(ValueError, "Restore the original"):
+            wizard.install_setup(self.state)
+        self.assertFalse((api / "data-key").exists())
+
+    def test_interrupted_enrollment_key_write_preserves_owner_and_data_key(self):
+        write = wizard.write_file
+
+        def interrupted(path, value, **kwargs):
+            if path.name == "enrollment-private.pem":
+                raise OSError("interrupted")
+            write(path, value, **kwargs)
+
+        with patch.object(wizard, "write_file", side_effect=interrupted), self.assertRaisesRegex(OSError, "interrupted"):
+            self.install_empty()
+        owner = self.state / "secrets/api/_onboarding/owner-token"
+        first = owner.read_bytes()
+        journal = json.loads((self.state / ".pending-onboarding.json").read_text())
+        with patch("builtins.input", side_effect=AssertionError("unexpected prompt")):
+            wizard.install_setup(self.state)
+        self.assertEqual(first, owner.read_bytes())
+        self.assertEqual(journal["dataKey"], (owner.parent / "data-key").read_text().strip())
+        self.assertFalse((self.state / ".pending-onboarding.json").exists())
+        self.assertEqual([], wizard.load_projects(self.state))
+
+    def test_upgrade_reuses_legacy_profile_without_modifying_bindings(self):
+        self.register()
+        self.register("second")
+        original = {file: file.read_bytes() for file in self.state.rglob("*") if file.is_file()}
+        with patch("builtins.input", side_effect=AssertionError("unexpected prompt")):
+            wizard.install_setup(self.state, upgrade=True)
+        worker = self.state / "secrets/worker/_onboarding"
+        self.assertEqual((worker / "github.pem").read_text().strip(), self.key.read_text().strip())
+        self.assertEqual(json.loads((worker / "github-profile.json").read_text())["githubAppId"], "1234")
+        self.assertEqual(original, {file: file.read_bytes() for file in original})
+
+    def test_upgrade_prompts_when_legacy_credentials_or_origins_disagree(self):
+        self.register()
+        self.register("second")
+        config = self.state / "config/projects.json"
+        projects = json.loads(config.read_text())
+        projects[1].update(githubInstallationId="789", rakazoWebhookUrl="https://second.example/api/v1/bots/lead/webhook")
+        config.write_text(json.dumps(projects))
+        with patch("builtins.input", side_effect=["https://shared.example", "456", "987", str(self.key)]) as ask:
+            wizard.install_setup(self.state, upgrade=True)
+        self.assertEqual(ask.call_count, 4)
+        self.assertEqual(json.loads(config.read_text()), projects)
+        api = self.state / "secrets/api/_onboarding"
+        self.assertEqual((api / "origin").read_text().strip(), "https://shared.example")
+        profile = self.state / "secrets/worker/_onboarding/github-profile.json"
+        self.assertEqual(json.loads(profile.read_text())["githubInstallationId"], "987")
+
+    def test_upgrade_missing_legacy_config_never_creates_an_empty_replacement(self):
+        self.register()
+        config = self.state / "config/projects.json"
+        config.unlink()
+        with self.assertRaisesRegex(ValueError, "original legacy project list"):
+            wizard.install_setup(self.state, upgrade=True)
+        self.assertFalse(config.exists())
 
     @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0, "requires rootful Linux")
     def test_check_detects_an_unreadable_bind_mounted_secret(self):

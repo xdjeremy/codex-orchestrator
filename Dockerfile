@@ -22,6 +22,7 @@ COPY --from=dependencies /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY package.json ./
 COPY migrations ./migrations
+COPY deploy/pair-project.html ./deploy/pair-project.html
 RUN install -d -m 0700 -o node -g node /var/lib/orchestrator/artifacts
 USER node
 EXPOSE 8080 8787

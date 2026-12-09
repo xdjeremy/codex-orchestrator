@@ -63,6 +63,20 @@ class UpdaterTest(unittest.TestCase):
         self.new.healthy.assert_called_once()
         self.assertFalse(self.file.exists())
 
+    def test_project_add_prints_pairing_instructions_without_touching_running_services(self):
+        self.file.unlink()
+        updater.write_json(self.state / "installation.json", {
+            "proxy": "host", "initialVersion": self.old.release.name, "owner": "test-owner",
+        })
+        command = ["rakazo-orch", "--state", str(self.state), "project", "add"]
+        deployed_launcher = str(self.old.release / "scripts/rakazo-orch")
+        with patch.object(updater.sys, "argv", command), patch.object(updater, "__file__", deployed_launcher), \
+                patch.object(updater, "claim_installation"), patch.object(updater.Deployment, "configure") as configure, \
+                patch.object(updater.Deployment, "compose", side_effect=AssertionError("unexpected container change")):
+            updater.main()
+        configure.assert_called_once_with("--check")
+        self.assertFalse(self.file.exists())
+
     def test_release_rejects_corruption_and_escaping_paths(self):
         tag = "v9.0.0"
         filename = f"rakazo-orch-{tag}.tar.gz"

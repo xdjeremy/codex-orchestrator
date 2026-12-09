@@ -6,7 +6,7 @@ export type GitHubConfig = {
   installationId: string;
   privateKey: string;
   repository: string;
-  baseBranch: string;
+  baseBranch?: string;
 };
 
 const sha = z.string().regex(/^[0-9a-f]{40}$/);
@@ -14,12 +14,19 @@ const repositoryName = /^(?!-)[a-z\d-]+\/[a-z\d_.-]+$/i;
 const validBranch = /^(?!-)[a-z\d_./-]+$/i;
 const gitHubTimeout = 10_000;
 
+function checkBranch(branch: string): void {
+  if (!validBranch.test(branch) || branch.includes("..") || branch.endsWith(".") ||
+      branch.split("/").some(part => !part || part.startsWith(".") || part.endsWith(".lock"))) {
+    throw new Error("Invalid allowed GitHub base branch");
+  }
+}
+
 export class GitHubApp {
   #appId: string;
   #installationId: string;
   #key: KeyObject;
   #repository: string;
-  #baseBranch: string;
+  #baseBranch?: string;
   #fetch: typeof fetch;
 
   constructor(config: GitHubConfig, fetcher: typeof fetch = fetch) {
@@ -29,14 +36,7 @@ export class GitHubApp {
     if (!repositoryName.test(config.repository) || /\/\.{1,2}$/.test(config.repository)) {
       throw new Error("Invalid allowed GitHub repository");
     }
-    if (
-      !validBranch.test(config.baseBranch) ||
-      config.baseBranch.includes("..") ||
-      config.baseBranch.endsWith(".") ||
-      config.baseBranch.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock"))
-    ) {
-      throw new Error("Invalid allowed GitHub base branch");
-    }
+    if (config.baseBranch !== undefined) checkBranch(config.baseBranch);
     try {
       this.#key = createPrivateKey(config.privateKey);
     } catch {
@@ -58,18 +58,50 @@ export class GitHubApp {
     }
 
     const token = await this.#installationToken({ contents: "read" });
-    const path = `/repos/${this.#repository}`;
-    const metadata = await this.#request(path, token, z.object({
+    const branch = await this.#defaultBranch(token);
+    if (!baseBranch || branch !== baseBranch) throw new Error("GitHub default branch is outside the configured project");
+    return this.#head(token, branch);
+  }
+
+  async inspectWorkerKit(): Promise<string> {
+    // Installation token requests accept repository names without owner qualification.
+    const installation = await this.#request(`/repos/${this.#repository}/installation`, this.#appJwt(),
+      z.object({ id: z.number().int().positive() }));
+    if (String(installation.id) !== this.#installationId) {
+      throw new Error("GitHub repository is outside the configured App installation");
+    }
+    const token = await this.#installationToken({ contents: "read" });
+    const branch = await this.#defaultBranch(token);
+    const commit = await this.#head(token, branch);
+    const paths = [".rakazo/pstack.lock", ".rakazo/worker.py", ".rakazo/WORKFLOW.md",
+      ".agents/skills/poteto-mode/SKILL.md", ".agents/skills/poteto-mode/worker.md"];
+    for (const path of paths) {
+      const file = await this.#request(`/repos/${this.#repository}/contents/${path}?ref=${commit}`, token,
+        z.object({ path: z.literal(path), type: z.literal("file"), encoding: z.literal("base64"), content: z.string().min(1) }))
+        .catch(() => { throw new Error(`Could not read ${path} at the default branch commit. Check access and install the pinned worker kit.`); });
+      if (path === ".rakazo/pstack.lock" &&
+          Buffer.from(file.content, "base64").toString("utf8").trim() !== "dd13d7a8dd3fce3f477e57ecdd2e75775c8adbd4") {
+        throw new Error("The pstack lock does not match michael-denyer/pstack-claude v0.9.180");
+      }
+    }
+    return branch;
+  }
+
+  async #defaultBranch(token: string): Promise<string> {
+    const metadata = await this.#request(`/repos/${this.#repository}`, token, z.object({
       full_name: z.string(),
       default_branch: z.string(),
     }));
-    if (metadata.full_name.toLowerCase() !== this.#repository.toLowerCase() ||
-        metadata.default_branch !== this.#baseBranch) {
-      throw new Error("GitHub default branch is outside the configured project");
+    if (metadata.full_name.toLowerCase() !== this.#repository.toLowerCase()) {
+      throw new Error("GitHub repository is outside the configured project");
     }
+    checkBranch(metadata.default_branch);
+    return metadata.default_branch;
+  }
 
-    const reference = `heads/${baseBranch}`;
-    const ref = await this.#request(`${path}/git/ref/${reference}`, token, z.object({
+  async #head(token: string, branch: string): Promise<string> {
+    const reference = `heads/${branch}`;
+    const ref = await this.#request(`/repos/${this.#repository}/git/ref/${reference}`, token, z.object({
       ref: z.literal(`refs/${reference}`),
       object: z.object({ type: z.literal("commit"), sha }),
     }));

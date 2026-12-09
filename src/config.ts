@@ -17,7 +17,7 @@ export type Project = z.infer<typeof project>
 export type ApiProject = Project & { leadToken: string; workerKey: string }
 export type WorkerProject = Project & { privateKey: string; webhookSecret: string }
 function projects(): Project[] {
-  const all = z.array(project).nonempty().parse(JSON.parse(readFileSync(process.env.PROJECTS_FILE ?? '/config/projects.json', 'utf8')))
+  const all = z.array(project).parse(JSON.parse(readFileSync(process.env.PROJECTS_FILE ?? '/config/projects.json', 'utf8')))
   if (new Set(all.map(p => p.id)).size !== all.length) throw new Error('Duplicate project id')
   return all
 }
@@ -35,6 +35,15 @@ export function apiProjects(): ApiProject[] {
 export function workerProjects(): WorkerProject[] {
   const dir = process.env.WORKER_SECRETS_DIR ?? '/run/orchestrator/worker'
   return projects().map(p => ({ ...p, privateKey: secret(dir, p.id, 'github.pem'), webhookSecret: secret(dir, p.id, 'webhook-secret') }))
+}
+export function onboardingProfile() {
+  const dir = join(process.env.WORKER_SECRETS_DIR ?? '/run/orchestrator/worker', '_onboarding')
+  const github = z.strictObject({
+    githubAppId: project.shape.githubAppId,
+    githubInstallationId: project.shape.githubInstallationId,
+  }).parse(JSON.parse(readFileSync(join(dir, 'github-profile.json'), 'utf8')))
+  const hex = z.string().regex(/^[a-f0-9]{64}$/).parse(readFileSync(join(dir, 'data-key'), 'utf8').trim())
+  return { ...github, privateKey: readFileSync(join(dir, 'github.pem'), 'utf8'), dataKey: Buffer.from(hex, 'hex') }
 }
 export function numberSetting(name: string, fallback: number, min = 1, max = 65535): number {
   return z.coerce.number().int().min(min).max(max).parse(process.env[name] ?? fallback)

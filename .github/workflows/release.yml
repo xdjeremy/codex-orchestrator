@@ -97,4 +97,4 @@ jobs:
           sha256sum -c SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$GITHUB_REF_NAME" --generate-notes \
-            rakazo-orch "rakazo-orch-$GITHUB_REF_NAME.tar.gz" SHA256SUMS
+            rakazo-orch "rakazo-orch-$GITHUB_REF_NAME.tar.gz" pair-project.html SHA256SUMS

@@ -7,6 +7,9 @@ import { Pool } from 'pg'
 import { z } from 'zod'
 import { Engine, EngineError, leadToolSchemas } from './engine.js'
 import { Artifacts, maxPatchBytes } from './artifacts.js'
+import { credentialHash, readOwnerSettings, type OwnerSettings } from './pairing.js'
+import { ProjectRegistry } from './registry.js'
+import { ownerHandler } from './onboarding.js'
 import { apiProjects, log, numberSetting, type ApiProject } from './config.js'
 
 const descriptions: Record<keyof typeof leadToolSchemas, string> = {
@@ -53,9 +56,9 @@ function json(res: ServerResponse, status: number, data: unknown) {
   res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' })
   res.end(JSON.stringify(data))
 }
-function leadHandler(project: ApiProject, engine: Engine, artifacts: Artifacts) {
+function leadHandler(projectId: string, engine: Engine, artifacts: Artifacts) {
   return toNodeHandler(createMcpHandler(() => {
-    const server = new McpServer({ name: 'rakazo-orchestrator', version: '0.1.0' })
+    const server = new McpServer({ name: 'rakazo-orchestrator', version: '0.2.0' })
     for (const name of Object.keys(leadToolSchemas) as (keyof typeof leadToolSchemas)[]) {
       const schema = name === 'get_review_evidence' ? evidenceSchema : leadToolSchemas[name]
       server.registerTool(name, { description: descriptions[name], inputSchema: schema }, async (args: Record<string, unknown>) => {
@@ -63,17 +66,17 @@ function leadHandler(project: ApiProject, engine: Engine, artifacts: Artifacts) 
           let result: unknown
           if (name === 'get_review_evidence') {
             const { offset, limit, ...query } = evidenceSchema.parse(args)
-            const metadata = z.looseObject({ sha256: z.string() }).parse(await engine.lead(project.id, name, query))
-            const patch = await artifacts.get(project.id, metadata.sha256)
+            const metadata = z.looseObject({ sha256: z.string() }).parse(await engine.lead(projectId, name, query))
+            const patch = await artifacts.get(projectId, metadata.sha256)
             if (offset > patch.length) throw new HttpError(400, 'Offset exceeds patch length')
             const slice = patch.subarray(offset, offset + limit)
             result = { ...metadata, offset, nextOffset: offset + slice.length < patch.length ? offset + slice.length : null,
               patchText: slice.toString('utf8'), patchBase64: slice.toString('base64') }
-          } else result = await engine.lead(project.id, name, args)
+          } else result = await engine.lead(projectId, name, args)
           return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] }
         } catch (error) {
           const [status, message] = safeError(error)
-          log('tool_failed', { project: project.id, tool: name, status })
+          log('tool_failed', { project: projectId, tool: name, status })
           return { isError: true, content: [{ type: 'text' as const, text: message }] }
         }
       })
@@ -81,8 +84,10 @@ function leadHandler(project: ApiProject, engine: Engine, artifacts: Artifacts) 
     return server
   }, { responseMode: 'json', legacy: 'stateless', maxRequestBodySize: 2 * 1024 * 1024 }))
 }
-export function makeListeners(pool: Pool, engine: Engine, projects: ApiProject[], artifacts: Artifacts) {
-  const handlers = new Map(projects.map(project => [project.id, leadHandler(project, engine, artifacts)]))
+export function makeListeners(pool: Pool, engine: Engine, projects: ApiProject[], artifacts: Artifacts, owner?: OwnerSettings) {
+  const registry = new ProjectRegistry(pool)
+  const ownerMcp = owner && ownerHandler(registry, owner, projects)
+  const handlers = new Map<string, ReturnType<typeof leadHandler>>()
   const api = createServer(async (req, res) => {
     try {
       if (req.headers.origin) throw new HttpError(403, 'Server-to-server access required')
@@ -90,11 +95,22 @@ export function makeListeners(pool: Pool, engine: Engine, projects: ApiProject[]
         await pool.query('SELECT 1')
         return json(res, 200, { ok: true })
       }
+      const token = bearer(req)
+      if (req.url === '/owner/mcp' && owner && ownerMcp) {
+        if (!equal(token, owner.ownerToken)) throw new HttpError(401, 'Invalid owner credential')
+        return await ownerMcp(req, res)
+      }
       const id = /^\/mcp\/([a-z0-9-]+)$/.exec(req.url ?? '')?.[1]
       if (!id) throw new HttpError(404, 'Unknown route')
       const project = projects.find(p => p.id === id)
-      if (!project || !equal(bearer(req), project.leadToken)) throw new HttpError(401, 'Invalid lead credential')
-      await handlers.get(id)!(req, res)
+      const authorized = token && (project ? equal(token, project.leadToken) : await registry.authorizeLead(id, credentialHash(token)))
+      if (!authorized) throw new HttpError(401, 'Invalid lead credential')
+      let handler = handlers.get(id)
+      if (!handler) {
+        handler = leadHandler(id, engine, artifacts)
+        handlers.set(id, handler)
+      }
+      await handler(req, res)
     } catch (error) { const [code, message] = safeError(error); if (!res.headersSent) json(res, code, { error: message }); else res.end() }
   })
   const callbacks = createServer(async (req, res) => {
@@ -104,7 +120,8 @@ export function makeListeners(pool: Pool, engine: Engine, projects: ApiProject[]
       if (!match) throw new HttpError(404, 'Unknown route')
       if (req.method !== 'POST') throw new HttpError(405, 'POST required')
       const key = req.headers['x-orchestrator-project-key']
-      const project = typeof key === 'string' && projects.find(p => equal(key, p.workerKey))
+      const project = typeof key === 'string' && key.length > 0 && key.length <= 4096 &&
+        (projects.find(p => equal(key, p.workerKey)) ?? await registry.callbackProject(credentialHash(key)))
       if (!project) throw new HttpError(401, 'Invalid worker credential')
       projectId = project.id
       const op = match[1] as 'claim' | 'updates' | 'ack' | 'decision' | 'result'
@@ -143,7 +160,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const engine = new Engine(pool)
   const projects = apiProjects()
   for (const p of projects) await engine.registerProject(p.id, { repository: p.repository, baseBranch: p.baseBranch, cloudEnvironment: p.cloudEnvironment })
-  const { api, callbacks } = makeListeners(pool, engine, projects, new Artifacts(process.env.ARTIFACT_DIR ?? '/var/lib/orchestrator/artifacts'))
+  const { api, callbacks } = makeListeners(pool, engine, projects, new Artifacts(process.env.ARTIFACT_DIR ?? '/var/lib/orchestrator/artifacts'), readOwnerSettings())
   api.listen(numberSetting('MCP_PORT', 8080), '0.0.0.0')
   callbacks.listen(numberSetting('CALLBACK_PORT', 8787), '0.0.0.0')
   log('api_started', { projects: projects.length })

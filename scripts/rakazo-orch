@@ -142,9 +142,8 @@ class Deployment:
             folder.rename(dest)
             sync_directory(dest.parent)
 
-    def configure(self, check=False):
-        args = [sys.executable, str(self.release / "deploy/project_setup.py"), str(self.state)]
-        subprocess.run(args + (["--check"] if check else []), check=True)
+    def configure(self, *args):
+        subprocess.run([sys.executable, str(self.release / "deploy/project_setup.py"), str(self.state), *args], check=True)
 
     def healthy(self):
         self.compose("up", "-d", "--wait", "--wait-timeout", "150", "--no-deps", "--force-recreate", *SERVICES)
@@ -182,13 +181,9 @@ def select_current(state, release):
     sync_directory(state)
 
 
-def project_ids(state):
-    return sorted(project["id"] for project in read_json(state / "config/projects.json"))
-
-
 def start_install(candidate, tag):
     state = candidate.state
-    candidate.configure(check=(state / "config/projects.json").exists() and not (state / ".pending-project.json").exists())
+    candidate.configure()
     candidate.networks()
     candidate.compose("pull", "db", *SERVICES)
     candidate.compose("up", "-d", "--wait", "--wait-timeout", "120", "db")
@@ -200,7 +195,7 @@ def start_install(candidate, tag):
     candidate.compose("run", "--rm", "--no-deps", "-T", "migrate")
     candidate.healthy()
     select_current(state, candidate.release)
-    print(f"Installed {tag}. Connect the proxy and the Rakazo lead using the README.", flush=True)
+    print(f"Installed {tag}. Connect the proxy and the owner onboarding integration in Rakazo using the README.", flush=True)
 
 
 def drain(old, timeout):
@@ -266,9 +261,9 @@ def arguments():
     restart.add_argument("--wait-seconds", type=int, default=300)
     subs.add_parser("cancel-update", help="Resume the current release before the backup phase begins")
     subs.add_parser("status", help="Show active and pending releases and container health")
-    project = subs.add_parser("project")
+    project = subs.add_parser("project", help="Show how to onboard a project from Rakazo")
     project.add_argument("action", choices=["add"])
-    project.add_argument("--wait-seconds", type=int, default=300)
+    project.add_argument("--wait-seconds", type=int, default=300, help=argparse.SUPPRESS)
     compose = subs.add_parser("compose", help="Run Compose with the installed files, volumes and networks")
     compose.add_argument("args", nargs=argparse.REMAINDER)
     return parser.parse_args()
@@ -309,9 +304,6 @@ def main():
             deployment(name).compose(*(["ps", "-a"] if args.command == "status" else args.args))
             return
         if args.command == "cancel-update":
-            if op and op["command"] == "project" and op["phase"] == "configure" and not (state / ".pending-project.json").exists() and op["projects"] == project_ids(state):
-                opfile.unlink()
-                return
             if not op or op["phase"] != "drain" or op["command"] == "project":
                 raise ValueError("Only a pending drain can be cancelled. Resume the recorded operation.")
             deployment(op["from"]).maintenance("off")
@@ -327,7 +319,13 @@ def main():
                 return
         elif not tag:
             raise ValueError("Complete the initial install first.")
-        target = tag if args.command in ("project", "restart") else args.version
+        if args.command == "project":
+            if op and op["command"] == "project":
+                raise ValueError("Resume the pending legacy project operation with its recorded release.")
+            deployment(tag).configure("--check")
+            print("Add repositories and Cloud environments using the owner MCP connection in Rakazo.")
+            return
+        target = tag if args.command == "restart" else args.version
         if op and (op["to"] != target or op["command"] != args.command):
             raise ValueError(f"Resume pending {op['command']} to {op['to']} first.")
         if args.command == "update" and not op:
@@ -346,7 +344,7 @@ def main():
             start_install(candidate, target)
             return
         if not op:
-            candidate.configure(check=True)
+            candidate.configure("--upgrade" if args.command == "update" else "--check")
             candidate.networks()
             if args.command == "update":
                 candidate.compose("pull", *SERVICES)
@@ -358,14 +356,6 @@ def main():
                 print("Worker kit changed. Review the release notes and apply the matching kit changes in each target repository.", flush=True)
             op = {"command": args.command, "from": tag, "to": target, "phase": "drain",
                   "backup": f"{tag}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid4().hex[:8]}"}
-            if args.command == "project":
-                op.update(phase="configure", projects=project_ids(state))
-            write_json(opfile, op)
-        if op["phase"] == "configure":
-            if (state / ".pending-project.json").exists() or op["projects"] == project_ids(state):
-                candidate.configure()
-            candidate.configure(check=True)
-            op["phase"] = "drain"
             write_json(opfile, op)
         rollout(deployment(op["from"]), candidate, op, args.wait_seconds)
 

@@ -34,6 +34,8 @@ class ReleaseBundleTest(unittest.TestCase):
                 for member in ("scripts/rakazo-orch", "deploy/postgres-init.sh", "scripts/install-worker-kit.sh"):
                     self.assertTrue(archive.getmember(member).mode & 0o111)
                 self.assertIn("deploy/project_setup.py", archive.getnames())
+                self.assertEqual((destination / "pair-project.html").read_bytes(), archive.extractfile("deploy/pair-project.html").read())
+                self.assertIn("  pair-project.html\n", checksums)
                 self.assertNotIn(".env", archive.getnames())
                 # Only the generated Compose file is needed for this offline validation.
                 compose = root / "compose.yaml"

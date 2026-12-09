@@ -87,3 +87,43 @@ test("omits provider response details and network errors", async () => {
   const disconnected = new GitHubApp(config, async () => { throw new Error("secret-provider-output"); });
   await assert.rejects(disconnected.readBaseSha(), { message: "GitHub request failed" });
 });
+
+test("onboarding discovers the branch and verifies the pinned worker kit at one exact commit", async () => {
+  const commit = "b".repeat(40);
+  let lock = "dd13d7a8dd3fce3f477e57ecdd2e75775c8adbd4\n";
+  const paths: string[] = [];
+  const app = new GitHubApp({ ...config, baseBranch: undefined }, async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (url.pathname === "/repos/acme/project/installation") {
+      assert.match(request.headers.get("authorization") ?? "", /^Bearer [^.]+\.[^.]+\.[^.]+$/);
+      return Response.json({ id: 100 });
+    }
+    if (request.method === "POST") {
+      assert.deepEqual(await request.json(), { repositories: ["project"], permissions: { contents: "read" } });
+      return Response.json({ token: "installation-token" });
+    }
+    assert.equal(request.headers.get("authorization"), "Bearer installation-token");
+    if (url.pathname === "/repos/acme/project") return Response.json({ full_name: "Acme/Project", default_branch: "release/current" });
+    if (url.pathname.endsWith("/git/ref/heads/release/current")) {
+      return Response.json({ ref: "refs/heads/release/current", object: { type: "commit", sha: commit } });
+    }
+    assert.equal(url.searchParams.get("ref"), commit);
+    const path = url.pathname.split("/contents/")[1];
+    paths.push(path);
+    return Response.json({ type: "file", path, encoding: "base64", content: Buffer.from(path.endsWith(".lock") ? lock : "kit").toString("base64") });
+  });
+  assert.equal(await app.inspectWorkerKit(), "release/current");
+  assert.deepEqual(paths, [".rakazo/pstack.lock", ".rakazo/worker.py", ".rakazo/WORKFLOW.md",
+    ".agents/skills/poteto-mode/SKILL.md", ".agents/skills/poteto-mode/worker.md"]);
+  lock = "wrong pin";
+  await assert.rejects(app.inspectWorkerKit(), /pstack lock/);
+});
+
+test("onboarding rejects a repository with the same name in another installation", async () => {
+  const app = new GitHubApp({ ...config, repository: "other-org/project", baseBranch: undefined }, async input => {
+    assert.equal(String(input), "https://api.github.com/repos/other-org/project/installation");
+    return Response.json({ id: 101 });
+  });
+  await assert.rejects(app.inspectWorkerKit(), /outside the configured App installation/);
+});

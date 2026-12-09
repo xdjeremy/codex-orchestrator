@@ -7,7 +7,9 @@ import { runCloud } from './cloud.js'
 import { Engine, type Claim } from './engine.js'
 import { GitHubApp } from './github.js'
 import { RakazoWebhook } from './notify.js'
-import { log, numberSetting, workerProjects, type Project } from './config.js'
+import { ProjectRegistry, type ActiveRegistration } from './registry.js'
+import { openWebhook } from './pairing.js'
+import { log, numberSetting, onboardingProfile, workerProjects, type Project, type WorkerProject } from './config.js'
 
 type Launcher = typeof runCloud
 export async function executeClaim(engine: Engine, project: Project, claim: Claim, base: () => Promise<string>,
@@ -62,14 +64,50 @@ export async function deliverNotification(engine: Engine, projectId: string, web
     log('notification_delivered', fields)
   } catch { log('notification_awaiting_retry', fields) }
 }
-async function main() {
-  const projects = workerProjects().map(config => ({
+function workerRuntime(config: WorkerProject) {
+  return {
     config, github: new GitHubApp({ ...config, appId: config.githubAppId, installationId: config.githubInstallationId }),
     webhook: new RakazoWebhook({ url: config.rakazoWebhookUrl, secret: config.webhookSecret }),
-  }))
+  }
+}
+
+function managedRuntime(project: ActiveRegistration) {
+  const { dataKey, ...profile } = onboardingProfile()
+  return workerRuntime({ ...project, ...profile, webhookSecret: openWebhook(dataKey, project.id, project.webhookCiphertext) })
+}
+
+export async function checkRegistration(registry: ProjectRegistry, fetcher: typeof fetch = fetch): Promise<void> {
+  const check = await registry.claimCheck()
+  if (!check) return
+  let github: GitHubApp
+  try {
+    const { githubAppId, githubInstallationId, privateKey, dataKey } = onboardingProfile()
+    const { id, repository, rakazoWebhookUrl } = check.registration
+    new RakazoWebhook({ url: rakazoWebhookUrl, secret: openWebhook(dataKey, id, check.webhookCiphertext) })
+    github = new GitHubApp({ appId: githubAppId, installationId: githubInstallationId, privateKey, repository }, fetcher)
+  } catch {
+    await registry.retryCheck(check, 'Check the installed GitHub App profile, pairing key, and webhook configuration.')
+    return
+  }
+
+  let branch: string
+  try {
+    branch = await github.inspectWorkerKit()
+  } catch (error) {
+    // GitHubApp supplies fixed, credential-free errors and never includes provider response text.
+    await registry.retryCheck(check, error instanceof Error ? error.message : 'GitHub repository verification failed.')
+    return
+  }
+  await registry.activate(check, branch)
+}
+
+async function main() {
+  const projects = new Map(workerProjects().map(config => [config.id, workerRuntime(config)]))
   const pool = new Pool({ connectionString: process.env.DATABASE_URL })
   const engine = new Engine(pool)
-  for (const { config } of projects) await engine.registerProject(config.id, { repository: config.repository, baseBranch: config.baseBranch, cloudEnvironment: config.cloudEnvironment })
+  const registry = new ProjectRegistry(pool)
+  for (const { config } of projects.values()) await engine.registerProject(config.id,
+    { repository: config.repository, baseBranch: config.baseBranch, cloudEnvironment: config.cloudEnvironment })
   const limit = numberSetting('GLOBAL_CONCURRENCY', 4, 1, 256)
   const interval = numberSetting('POLL_INTERVAL_MS', 5000, 50, 60000)
   const workerId = randomUUID()
@@ -78,10 +116,23 @@ async function main() {
   process.once('SIGINT', () => shutdown.abort())
   process.once('SIGTERM', () => shutdown.abort())
   let start = 0
+  let checking: Promise<void> | undefined
   while (!shutdown.signal.aborted) {
     try {
-      for (let i = 0; i < projects.length && !shutdown.signal.aborted; i++) {
-        const { config, github, webhook } = projects[(start + i) % projects.length]
+      if (!checking) {
+        checking = checkRegistration(registry).catch(() => log('project_registration_check_failed'))
+          .finally(() => { checking = undefined })
+      }
+      for (const registration of await registry.active()) {
+        if (projects.has(registration.id)) continue
+        try {
+          projects.set(registration.id, managedRuntime(registration))
+          log('project_discovered', { project: registration.id })
+        } catch { log('project_credentials_unavailable', { project: registration.id }) }
+      }
+      const active = [...projects.values()]
+      for (let i = 0; i < active.length && !shutdown.signal.aborted; i++) {
+        const { config, github, webhook } = active[(start + i) % active.length]
         await deliverNotification(engine, config.id, webhook)
         if (pending.size >= limit) continue
         const claim = await engine.claim(config, { workerId, globalLimit: limit })
@@ -91,11 +142,12 @@ async function main() {
           .finally(() => pending.delete(job))
         pending.add(job)
       }
-      start = (start + 1) % projects.length
+      start = active.length ? (start + 1) % active.length : 0
       await writeFile('/tmp/orchestrator-worker-health', String(Date.now()), { mode: 0o600 })
     } catch { log('worker_poll_failed') }
     await delay(interval, undefined, { signal: shutdown.signal }).catch(() => {})
   }
+  if (checking) await checking
   await Promise.allSettled(pending)
   await pool.end()
 }

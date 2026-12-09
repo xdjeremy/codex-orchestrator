@@ -21,6 +21,7 @@ ASSETS = (
     "deploy/Caddyfile.host.example",
     "deploy/compose.callback-proxy.yaml",
     "deploy/postgres-init.sh",
+    "deploy/pair-project.html",
     "deploy/project_setup.py",
     "deploy/rakazo.network.yaml",
     "scripts/install-worker-kit.sh",
@@ -66,7 +67,9 @@ def build(version, api_image, worker_image, destination):
     launcher = destination / "rakazo-orch"
     launcher.write_bytes(contents["scripts/rakazo-orch"])
     launcher.chmod(0o755)
-    lines = [f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}\n" for asset in (launcher, bundle)]
+    pairing = destination / "pair-project.html"
+    pairing.write_bytes(contents["deploy/pair-project.html"])
+    lines = [f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}\n" for asset in (launcher, bundle, pairing)]
     (destination / "SHA256SUMS").write_text("".join(lines), encoding="ascii")
 
 

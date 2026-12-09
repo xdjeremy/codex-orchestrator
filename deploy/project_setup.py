@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Create or verify the private project configuration consumed by the Compose services."""
+"""Prepare the installation-wide credentials and verify existing project bindings."""
 
 import argparse
 import fcntl
 import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -120,7 +121,7 @@ def load_projects(state):
         return []
     check_runtime_access(config, 4)
     projects = json.loads(config.read_text())
-    require(type(projects) is list and projects, "Expected a nonempty list in projects.json.")
+    require(type(projects) is list, "Expected a list in projects.json.")
     ids = set()
     tokens = set()
     for project in projects:
@@ -219,10 +220,138 @@ def setup(state, check=False):
     print(f"Codex Cloud HTTP network secret: {state}/secrets/api/{slug}/worker-key")
 
 
+def https_origin(value):
+    url = urlsplit(value)
+    require(url.scheme == "https" and url.hostname and not url.username and not url.password
+            and url.path in ("", "/") and not url.query and not url.fragment
+            and not re.search(r"[\s\\?#@]", value) and (url.port is None or url.port > 0),
+            "Enter the existing Rakazo HTTPS origin, e.g. https://rakazo.example.com.")
+    hostname = url.hostname.lower()
+    if ":" in hostname:
+        hostname = "[" + hostname + "]"
+    return "https://" + hostname + (f":{url.port}" if url.port not in (None, 443) else "")
+
+
+def infrastructure_profile(state, projects):
+    # Previous releases installed credentials per project. Reuse only one unambiguous profile.
+    profiles = set()
+    origins = set()
+    for project in projects:
+        webhook = urlsplit(project["rakazoWebhookUrl"])
+        origins.add(https_origin(f"{webhook.scheme}://{webhook.netloc}"))
+        pem = (state / "secrets/worker" / project["id"] / "github.pem").read_text().strip()
+        profiles.add((project["githubAppId"], project["githubInstallationId"], pem))
+    origin = origins.pop() if len(origins) == 1 else https_origin(input("Existing Rakazo HTTPS origin: ").strip())
+    if len(profiles) == 1:
+        app, installation, pem = profiles.pop()
+    else:
+        app = input("Shared GitHub App ID: ").strip()
+        installation = input("Shared GitHub App installation ID: ").strip()
+        pem = Path(input("Path to the GitHub App private key (.pem): ").strip()).expanduser().read_text().strip()
+    require(re.fullmatch(r"[A-Za-z0-9]+", app) and re.fullmatch(r"[1-9][0-9]*", installation),
+            "Invalid GitHub App or installation ID.")
+    validate_pem(pem)
+    return {"origin": origin, "githubAppId": app, "githubInstallationId": installation, "githubPem": pem}
+
+
+def installation_files(state, record):
+    api = state / "secrets/api/_onboarding"
+    worker = state / "secrets/worker/_onboarding"
+    profile = {key: record[key] for key in ("githubAppId", "githubInstallationId")}
+    return {
+        api / "owner-token": record["ownerToken"],
+        api / "origin": record["origin"],
+        api / "enrollment-private.pem": record["enrollmentKey"],
+        api / "data-key": record["dataKey"],
+        worker / "data-key": record["dataKey"],
+        worker / "github-profile.json": json.dumps(profile),
+        worker / "github.pem": record["githubPem"],
+    }
+
+
+def verify_installation(state):
+    api = state / "secrets/api/_onboarding"
+    worker = state / "secrets/worker/_onboarding"
+    for directory, files in (
+        (api, ("owner-token", "data-key", "origin", "enrollment-private.pem")),
+        (worker, ("github-profile.json", "data-key", "github.pem")),
+    ):
+        for parent in (directory.parent, directory):
+            check_runtime_access(parent, 1)
+        for filename in files:
+            path = directory / filename
+            require(path.is_file(), f"Missing {path}. Restore the original installation credential.")
+            check_runtime_access(path, 4)
+
+    key = (api / "data-key").read_text().strip()
+    owner = (api / "owner-token").read_text().strip()
+    require(re.fullmatch(r"[a-f0-9]{64}", key) and key == (worker / "data-key").read_text().strip()
+            and len(owner) >= 32 and owner != key, "Invalid or mismatched installation credentials.")
+    https_origin((api / "origin").read_text().strip())
+    profile = json.loads((worker / "github-profile.json").read_text())
+    require(isinstance(profile, dict) and re.fullmatch(r"[A-Za-z0-9]+", str(profile.get("githubAppId", "")))
+            and re.fullmatch(r"[1-9][0-9]*", str(profile.get("githubInstallationId", ""))),
+            "Invalid shared GitHub App profile.")
+    validate_pem((worker / "github.pem").read_text())
+    der = subprocess.check_output(["openssl", "pkey", "-in", str(api / "enrollment-private.pem"),
+                                   "-passin", "pass:", "-pubout", "-outform", "DER"], stderr=subprocess.DEVNULL)
+    return hashlib.sha256(der).hexdigest()
+
+
+def install_setup(state, *, check=False, upgrade=False):
+    marker = state / "onboarding.ready"
+    pending = state / ".pending-onboarding.json"
+    config = state / "config/projects.json"
+    if (state / ".pending-project.json").exists():
+        require(not check, "Interrupted legacy project setup. Resume the installation or upgrade.")
+        setup(state)  # Finish the existing journal without generating new project credentials.
+    if check or upgrade or marker.exists():
+        require(config.is_file(), f"Missing {config}. Restore the original legacy project list.")
+    projects = load_projects(state)
+    if not marker.exists():
+        require(not check, "Installation onboarding has not been initialized.")
+        if pending.exists():
+            record = json.loads(pending.read_text())
+        else:
+            require(not any((state / "secrets" / role / "_onboarding").exists() for role in ("api", "worker")),
+                    "Incomplete installation credentials without a setup journal. Restore the matching backup.")
+            record = infrastructure_profile(state, projects)
+            record.update(ownerToken=secrets.token_hex(32), dataKey=secrets.token_hex(32),
+                          enrollmentKey=subprocess.check_output(["openssl", "genrsa", "3072"],
+                                                                stderr=subprocess.DEVNULL, text=True).strip())
+            write_file(pending, json.dumps(record))
+        env = state / ".env"
+        if not env.exists():
+            write_file(env, "".join(f"{key}={secrets.token_hex(32)}\n" for key in ENV_KEYS))
+        validate_env(env)
+        (state / "secrets").mkdir(mode=0o700, exist_ok=True)
+        for path, value in installation_files(state, record).items():
+            runtime_dir(path.parent.parent)
+            runtime_dir(path.parent)
+            if path.exists():
+                require(path.read_text() == value + "\n", f"Credential conflicts with setup journal: {path}")
+            else:
+                write_file(path, value + "\n", runtime=True)
+        if not config.exists():
+            runtime_dir(config.parent)
+            write_file(config, "[]\n", runtime=True)
+        fingerprint = verify_installation(state)
+        write_file(marker, fingerprint + "\n")
+    else:
+        fingerprint = verify_installation(state)
+        require(marker.read_text().strip() == fingerprint, "Enrollment key differs from the recorded installation key.")
+    pending.unlink(missing_ok=True)
+    print(f"Owner MCP URL: http://orchestrator-api:8080/owner/mcp")
+    print(f"Owner bearer token file: {state}/secrets/api/_onboarding/owner-token")
+    print(f"Trusted enrollment fingerprint (SHA-256 of SPKI DER): {fingerprint}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("state", type=Path)
-    parser.add_argument("--check", action="store_true", help="validate project configuration without prompting")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="verify the installed credentials without prompting")
+    mode.add_argument("--upgrade", action="store_true", help="initialize owner onboarding on an existing deployment")
     args = parser.parse_args()
     if sys.platform.startswith("linux") and os.geteuid() not in (0, 1000):
         raise ValueError("Run as root or UID 1000 so the service containers can read their credentials.")
@@ -232,7 +361,7 @@ def main():
     fd = os.open(state, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        setup(state, args.check)
+        install_setup(state, check=args.check, upgrade=args.upgrade)
     finally:
         os.close(fd)
 
@@ -240,5 +369,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (EOFError, KeyboardInterrupt, OSError, ValueError, getpass.GetPassWarning) as error:
+    except (EOFError, KeyboardInterrupt, OSError, ValueError, subprocess.CalledProcessError, getpass.GetPassWarning) as error:
         sys.exit(f"Project setup stopped: {error or 'input interrupted'}.")

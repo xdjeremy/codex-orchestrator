@@ -154,13 +154,21 @@ export class Engine {
       await this.pool.query('INSERT INTO rakazo_projects (id) VALUES ($1) ON CONFLICT DO NOTHING', [projectId])
       return
     }
-    const { rowCount } = await this.pool.query(
-      `INSERT INTO rakazo_projects (id, binding) VALUES ($1, $2)
-       ON CONFLICT (id) DO UPDATE SET binding = EXCLUDED.binding
-       WHERE rakazo_projects.binding IS NULL OR rakazo_projects.binding = EXCLUDED.binding`,
-      [projectId, JSON.stringify(projectBindingSchema.parse(binding))],
-    )
-    if (!rowCount) conflict('Project repository, base branch, or Cloud environment differs from its persisted binding')
+    const parsed = projectBindingSchema.parse(binding)
+    await transaction(this.pool, async client => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('rakazo-enrollment'),hashtext($1))", [parsed.cloudEnvironment])
+      const managed = await client.query(
+        "SELECT 1 FROM rakazo_projects WHERE registration->>'cloudEnvironment'=$1 LIMIT 1", [parsed.cloudEnvironment])
+      if (managed.rowCount) conflict('Cloud environment is reserved by a managed registration')
+      const { rowCount } = await client.query(
+        `INSERT INTO rakazo_projects (id, binding) VALUES ($1, $2)
+         ON CONFLICT (id) DO UPDATE SET binding = EXCLUDED.binding
+         WHERE rakazo_projects.registration IS NULL AND
+               (rakazo_projects.binding IS NULL OR rakazo_projects.binding = EXCLUDED.binding)`,
+        [projectId, JSON.stringify(parsed)],
+      )
+      if (!rowCount) conflict('Project repository, base branch, or Cloud environment differs from its persisted binding')
+    })
   }
 
   async read(projectId: string, ticketId: string): Promise<Ticket> {
