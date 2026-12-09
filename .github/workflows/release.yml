@@ -1,0 +1,100 @@
+name: Release VPS installer and images
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_DB: disposable
+          POSTGRES_USER: tester
+          POSTGRES_PASSWORD: localonly
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 15
+    env:
+      PG_TEST_URL: postgresql://tester:localonly@127.0.0.1:5432/disposable
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify stable version
+        run: '[[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - run: python3 -m unittest discover -s test -p '*_test.py'
+      - name: Exercise an installation and upgrade against a local image registry
+        run: sudo python3 test/release_lifecycle.py
+
+  publish:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Protect existing releases
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::error::A release already exists. Use a new version."
+            exit 1
+          fi
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Log in to GHCR
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Push versioned images and package their exact digests
+        run: |
+          set -euo pipefail
+          for target in api worker; do
+            image="ghcr.io/${GITHUB_REPOSITORY,,}-$target"
+            docker buildx build --platform linux/amd64,linux/arm64 --target "$target" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+              --tag "$image:$GITHUB_REF_NAME" --metadata-file "$RUNNER_TEMP/$target.json" --push .
+            digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/$target.json")
+            reference="$image@$digest"
+            docker buildx imagetools inspect "$reference" --raw | jq -e '
+              [.manifests[].platform | select(.os == "linux") | .architecture]
+              | contains(["amd64", "arm64"])'
+            printf '%s\n' "$reference" > "$RUNNER_TEMP/$target.image"
+
+            if ! DOCKER_CONFIG="$(mktemp -d)" docker manifest inspect "$reference" >/dev/null; then
+              echo "::warning::Set $image package visibility to Public for anonymous VPS installs, or authenticate Docker to GHCR on the VPS."
+            fi
+          done
+          python3 scripts/package-release.py "$GITHUB_REF_NAME" \
+            "$(cat "$RUNNER_TEMP/api.image")" "$(cat "$RUNNER_TEMP/worker.image")" "$RUNNER_TEMP/assets"
+      - name: Publish installer, versioned bundle, and checksums
+        run: |
+          cd "$RUNNER_TEMP/assets"
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --generate-notes \
+            rakazo-orch "rakazo-orch-$GITHUB_REF_NAME.tar.gz" SHA256SUMS

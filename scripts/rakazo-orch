@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""Install and update the Rakazo Codex orchestrator on a Docker Compose host."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from urllib.request import urlopen
+from uuid import uuid4
+
+RELEASE_URL = "https://github.com/xdjeremy/codex-orchestrator/releases/download"
+VERSION = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+SERVICES = ["orchestrator-api", "orchestrator-worker"]
+PROJECT = "codex-orchestrator"
+
+
+def version(value):
+    if not VERSION.fullmatch(value):
+        raise ValueError("Use an exact release such as v0.1.0.")
+    return value
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_json(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+        json.dump(value, tmp)
+        tmp.write("\n")
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
+    sync_directory(path.parent)
+
+
+def read_json(path):
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def fetch_release(state, tag):
+    releases = state / "releases"
+    releases.mkdir(exist_ok=True)
+    target = releases / version(tag)
+    if target.is_dir():
+        if (target / "VERSION").read_text().strip() != tag:
+            raise ValueError("Cached release version mismatch.")
+        return target
+    asset = f"rakazo-orch-{tag}.tar.gz"
+    base = f"{RELEASE_URL}/{tag}"
+    with tempfile.TemporaryDirectory(dir=releases) as work:
+        work = Path(work)
+        with urlopen(f"{base}/SHA256SUMS", timeout=30) as response:
+            sums = response.read(8192).decode().splitlines()
+        expected = [m[1] for line in sums if (m := re.fullmatch(r"([0-9a-f]{64}) [ *]" + re.escape(asset), line))]
+        if len(expected) != 1:
+            raise ValueError(f"Release has no unique checksum for {asset}.")
+        with urlopen(f"{base}/{asset}", timeout=60) as response, (work / asset).open("wb") as out:
+            shutil.copyfileobj(response, out)
+        if hashlib.sha256((work / asset).read_bytes()).hexdigest() != expected[0]:
+            raise ValueError("Release checksum mismatch.")
+        tree = work / "tree"
+        tree.mkdir()
+        with tarfile.open(work / asset, "r:gz") as archive:
+            for item in archive:
+                child = Path(item.name)
+                if child.is_absolute() or ".." in child.parts or not (item.isdir() or item.isfile()):
+                    raise ValueError("Invalid entry in the release archive.")
+                dest = tree / child
+                if item.isdir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with dest.open("xb") as out, archive.extractfile(item) as source:
+                        shutil.copyfileobj(source, out)
+                    dest.chmod(0o755 if item.mode & 0o111 else 0o644)
+        if (tree / "VERSION").read_text().strip() != tag or not (tree / "scripts/rakazo-orch").is_file():
+            raise ValueError("Incomplete release archive.")
+        tree.rename(target)
+    return target
+
+
+class Deployment:
+    def __init__(self, state, release, proxy):
+        self.state = state
+        self.release = release
+        self.env = {**os.environ, "RAKAZO_ORCH_STATE": str(state)}
+        self.args = ["docker", "compose", "--project-name", PROJECT, "--env-file", str(state / ".env"),
+                     "-f", str(release / "compose.yaml")]
+        if proxy == "container":
+            self.args += ["-f", str(release / "deploy/compose.callback-proxy.yaml")]
+
+    def compose(self, *args, **options):
+        return subprocess.run([*self.args, *args], env=self.env, check=True, **options)
+
+    def maintenance(self, action):
+        result = self.compose("run", "--rm", "--no-deps", "-T", "orchestrator-api", "node",
+                              "dist/operator.js", "maintenance", action, stdout=subprocess.PIPE, text=True)
+        return json.loads(result.stdout)
+
+    def networks(self):
+        model = json.loads(self.compose("config", "--format", "json", stdout=subprocess.PIPE).stdout)
+        for network in model["networks"].values():
+            if not network.get("external"):
+                continue
+            name = network["name"]
+            exists = subprocess.run(["docker", "network", "ls", "--format", "{{.Name}}"],
+                                    stdout=subprocess.PIPE, text=True, check=True)
+            if name not in exists.stdout.splitlines():
+                subprocess.run(["docker", "network", "create", "--internal", name], check=True)
+
+    def backup(self, dest):
+        if dest.exists():
+            return
+        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+            folder = Path(tmp) / "backup"
+            folder.mkdir()
+            with (folder / "state.dump").open("wb") as out:
+                self.compose("exec", "-T", "db", "pg_dump", "-U", "postgres", "-d", "orchestrator", "-Fc", stdout=out)
+                os.fsync(out.fileno())
+            with (folder / "artifacts.tar").open("wb") as out:
+                self.compose("run", "--rm", "--no-deps", "-T", "--entrypoint", "tar", "orchestrator-api",
+                             "-C", "/var/lib/orchestrator/artifacts", "-cf", "-", ".", stdout=out)
+                os.fsync(out.fileno())
+            with (folder / "VERSION").open("w") as out:
+                out.write(self.release.name + "\n")
+                out.flush()
+                os.fsync(out.fileno())
+            sync_directory(folder)
+            folder.rename(dest)
+            sync_directory(dest.parent)
+
+    def configure(self, check=False):
+        args = [sys.executable, str(self.release / "deploy/project_setup.py"), str(self.state)]
+        subprocess.run(args + (["--check"] if check else []), check=True)
+
+    def healthy(self):
+        self.compose("up", "-d", "--wait", "--wait-timeout", "150", "--no-deps", "--force-recreate", *SERVICES)
+
+
+def prevent_adoption():
+    # An unmanaged checkout may share the default project/volume names.
+    for resource in ("container", "volume", "network"):
+        command = ["docker", resource, "ls", "--quiet", "--filter", f"label=com.docker.compose.project={PROJECT}"]
+        if resource == "container":
+            command.append("--all")
+        if subprocess.check_output(command).strip():
+            raise ValueError(f"Found an existing unmanaged {PROJECT} Docker project. Use its original deployment directory.")
+
+
+def claim_installation(settings):
+    volume = PROJECT + "-installer"
+    label = "io.rakazo.orchestrator.owner"
+    found = subprocess.check_output(["docker", "volume", "ls", "--format", "{{.Name}}"], text=True)
+    if volume not in found.splitlines():
+        prevent_adoption()
+        subprocess.run(["docker", "volume", "create", "--label", f"{label}={settings['owner']}", volume],
+                       check=True, stdout=subprocess.DEVNULL)
+    owner = subprocess.check_output(["docker", "volume", "inspect", "--format",
+                                     '{{index .Labels "' + label + '"}}', volume], text=True).strip()
+    if owner != settings["owner"]:
+        raise ValueError("This Docker host already has an installation owned by a different state directory.")
+
+
+def select_current(state, release):
+    link = state / ".current-next"
+    link.unlink(missing_ok=True)
+    link.symlink_to(Path("releases") / release.name)
+    link.replace(state / "current")
+    sync_directory(state)
+
+
+def project_ids(state):
+    return sorted(project["id"] for project in read_json(state / "config/projects.json"))
+
+
+def start_install(candidate, tag):
+    state = candidate.state
+    candidate.configure(check=(state / "config/projects.json").exists() and not (state / ".pending-project.json").exists())
+    candidate.networks()
+    candidate.compose("pull", "db", *SERVICES)
+    candidate.compose("up", "-d", "--wait", "--wait-timeout", "120", "db")
+    status = subprocess.run([*candidate.args, "run", "--rm", "--no-deps", "-T", "orchestrator-worker",
+                             "codex", "login", "status"], env=candidate.env)
+    if status.returncode:
+        candidate.compose("run", "--rm", "--no-deps", "orchestrator-worker", "codex", "login", "--device-auth")
+        candidate.compose("run", "--rm", "--no-deps", "-T", "orchestrator-worker", "codex", "login", "status")
+    candidate.compose("run", "--rm", "--no-deps", "-T", "migrate")
+    candidate.healthy()
+    select_current(state, candidate.release)
+    print(f"Installed {tag}. Connect the proxy and the Rakazo lead using the README.", flush=True)
+
+
+def drain(old, timeout):
+    deadline = time.monotonic() + timeout
+    status = old.maintenance("on")
+    while status["busy"]:
+        print(f"Dispatch paused. Waiting for work to settle: {status}", flush=True)
+        if status.get("uncertain") or time.monotonic() >= deadline:
+            raise ValueError("Dispatch remains paused. Inspect ticket state, reconcile uncertain launches, "
+                             "then retry the same command, or run cancel-update.")
+        time.sleep(min(5, max(0, deadline - time.monotonic())))
+        status = old.maintenance("status")
+    if not status["enabled"]:
+        raise ValueError("Maintenance barrier was released unexpectedly.")
+
+
+def rollout(old, new, journal, timeout):
+    # Persist each phase before entering it. A retry never snapshots a partially migrated database.
+    state = old.state
+    path = state / "operation.json"
+    def advance(phase):
+        journal["phase"] = phase
+        write_json(path, journal)
+
+    if journal["phase"] == "drain":
+        drain(old, timeout)
+        advance("backup")
+    if journal["phase"] == "backup":
+        old.compose("stop", *reversed(SERVICES))
+        backups = state / "backups"
+        backups.mkdir(exist_ok=True)
+        dest = backups / journal["backup"]
+        old.backup(dest)
+        print(f"Pre-upgrade database and artifacts: {dest}", flush=True)
+        advance("activate")
+    if journal["phase"] == "activate":
+        new.compose("run", "--rm", "--no-deps", "-T", "migrate")
+        new.healthy()
+        advance("resume")
+    if journal["phase"] == "resume":
+        select_current(state, new.release)
+        new.maintenance("off")
+        path.unlink()
+        print(f"{new.release.name} is healthy. Dispatch resumed.", flush=True)
+
+
+def kit_changed(old, new):
+    paths = ["worker-kit/worker.py", "worker-kit/WORKFLOW.md", "scripts/install-worker-kit.sh"]
+    return any((old / p).read_bytes() != (new / p).read_bytes() for p in paths)
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", default=os.environ.get("RAKAZO_ORCH_STATE", "/opt/rakazo-orchestrator"))
+    subs = parser.add_subparsers(dest="command", required=True)
+    install = subs.add_parser("install", help="Set up one VPS using a tagged GitHub release")
+    install.add_argument("version", type=version)
+    install.add_argument("--proxy", choices=["host", "container"])
+    update = subs.add_parser("update", help="Upgrade the existing installation to an exact release")
+    update.add_argument("version", type=version)
+    update.add_argument("--wait-seconds", type=int, default=300)
+    restart = subs.add_parser("restart", help="Drain, back up and restart the current release")
+    restart.add_argument("--wait-seconds", type=int, default=300)
+    subs.add_parser("cancel-update", help="Resume the current release before the backup phase begins")
+    subs.add_parser("status", help="Show active and pending releases and container health")
+    project = subs.add_parser("project")
+    project.add_argument("action", choices=["add"])
+    project.add_argument("--wait-seconds", type=int, default=300)
+    compose = subs.add_parser("compose", help="Run Compose with the installed files, volumes and networks")
+    compose.add_argument("args", nargs=argparse.REMAINDER)
+    return parser.parse_args()
+
+
+def main():
+    args = arguments()
+    state = Path(args.state).expanduser().resolve()
+    state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with (state / "lifecycle.lock").open("a") as lock:
+        # Allow inspection and operator reconciliation while the updater is waiting.
+        if args.command not in ("status", "compose"):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("Another lifecycle command is running.") from None
+        settings = read_json(state / "installation.json")
+        opfile = state / "operation.json"
+        op = read_json(opfile)
+        current = state / "current"
+        tag = current.resolve().name if current.is_symlink() else None
+        if args.command == "install" and settings is None:
+            settings = {"proxy": args.proxy or "host", "initialVersion": args.version, "owner": uuid4().hex}
+            write_json(state / "installation.json", settings)
+        if settings is None:
+            raise ValueError("This directory has no managed installation. Run install first.")
+        claim_installation(settings)
+        def deployment(name):
+            return Deployment(state, state / "releases" / version(name), settings["proxy"])
+        if tag and args.command in ("status", "compose", "cancel-update", "restart", "project"):
+            installed = deployment(tag).release / "scripts/rakazo-orch"
+            if Path(__file__).resolve() != installed.resolve():
+                os.execv(sys.executable, [sys.executable, str(installed), *sys.argv[1:]])
+        if args.command in ("status", "compose"):
+            name = tag or settings["initialVersion"]
+            if args.command == "status":
+                print(json.dumps({"current": tag, "pending": op, "proxy": settings["proxy"]}), flush=True)
+            deployment(name).compose(*(["ps", "-a"] if args.command == "status" else args.args))
+            return
+        if args.command == "cancel-update":
+            if op and op["command"] == "project" and op["phase"] == "configure" and not (state / ".pending-project.json").exists() and op["projects"] == project_ids(state):
+                opfile.unlink()
+                return
+            if not op or op["phase"] != "drain" or op["command"] == "project":
+                raise ValueError("Only a pending drain can be cancelled. Resume the recorded operation.")
+            deployment(op["from"]).maintenance("off")
+            opfile.unlink()
+            return
+        if args.command == "install":
+            if args.proxy and args.proxy != settings["proxy"]:
+                raise ValueError("Proxy mode differs from this installation.")
+            if op or (tag and tag != args.version) or (not tag and args.version != settings["initialVersion"]):
+                raise ValueError("Use update for an installed release or retry the original install.")
+            if tag:
+                print(f"{tag} already installed.")
+                return
+        elif not tag:
+            raise ValueError("Complete the initial install first.")
+        target = tag if args.command in ("project", "restart") else args.version
+        if op and (op["to"] != target or op["command"] != args.command):
+            raise ValueError(f"Resume pending {op['command']} to {op['to']} first.")
+        if args.command == "update" and not op:
+            if tag == target:
+                print(f"{tag} already installed.")
+                return
+            if tuple(map(int, VERSION.fullmatch(target).groups())) < tuple(map(int, VERSION.fullmatch(tag).groups())):
+                raise ValueError("For downgrades use the matched backup and rollback procedure in the README.")
+        release = fetch_release(state, target)
+        script = release / "scripts/rakazo-orch"
+        if Path(__file__).resolve() != script.resolve():
+            # Let the selected release operate its own migration and startup protocol.
+            os.execv(sys.executable, [sys.executable, str(script), *sys.argv[1:]])
+        candidate = deployment(target)
+        if args.command == "install":
+            start_install(candidate, target)
+            return
+        if not op:
+            candidate.configure(check=True)
+            candidate.networks()
+            if args.command == "update":
+                candidate.compose("pull", *SERVICES)
+                old_db = json.loads((current / "compose.yaml").read_text())["services"]["db"]
+                new_db = json.loads((release / "compose.yaml").read_text())["services"]["db"]
+                if old_db != new_db:
+                    raise ValueError("This release changes the PostgreSQL service. Follow its database migration instructions before upgrading.")
+            if tag != target and kit_changed(current, release):
+                print("Worker kit changed. Review the release notes and apply the matching kit changes in each target repository.", flush=True)
+            op = {"command": args.command, "from": tag, "to": target, "phase": "drain",
+                  "backup": f"{tag}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{uuid4().hex[:8]}"}
+            if args.command == "project":
+                op.update(phase="configure", projects=project_ids(state))
+            write_json(opfile, op)
+        if op["phase"] == "configure":
+            if (state / ".pending-project.json").exists() or op["projects"] == project_ids(state):
+                candidate.configure()
+            candidate.configure(check=True)
+            op["phase"] = "drain"
+            write_json(opfile, op)
+        rollout(deployment(op["from"]), candidate, op, args.wait_seconds)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError, EOFError) as exc:
+        sys.exit(f"rakazo-orch: {exc}")

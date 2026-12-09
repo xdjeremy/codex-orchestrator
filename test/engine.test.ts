@@ -23,6 +23,109 @@ async function prepare(engine: Engine, claim: Claim) {
   return nonce
 }
 
+test('maintenance drains Cloud turns and delivery leases, then resumes the waiting ticket on its thread', { skip: !url }, async () => {
+  const pool = new Pool({ connectionString: url })
+  const engine = new Engine(pool)
+  const project = { id: randomUUID(), maxConcurrent: 1 }
+  const other = { id: randomUUID(), maxConcurrent: 1 }
+  try {
+    await migrate(pool)
+    for (const { id } of [project, other]) {
+      await engine.lead(id, 'approve_plan', { requestId: 'plan', revision: 0, tickets: [item] })
+    }
+    const claim = await engine.claim(project, { workerId: 'sender' })
+    const pending = await engine.claim(other, { workerId: 'preparing' })
+    assert.ok(claim && pending)
+    const grant = await engine.claimGrant(project.id, claim.jobId, await prepare(engine, claim))
+    await engine.recordPrepared(pending, { baseSha })
+    await engine.callback(project.id, grant.token, 'decision', { questionId: 'q', question: 'What sentence?' })
+    const delivery = await engine.leaseOutbox(project.id)
+    assert.ok(delivery?.leaseToken)
+    assert.deepEqual(await engine.maintenance('on'), { enabled: true, busy: 3, jobs: 2, uncertain: 0, deliveries: 1 })
+    assert.equal(await engine.beginDispatch(pending), false)
+    assert.equal((await engine.read(other.id, 'T1')).status, 'queued')
+
+    const restarted = new Engine(pool)
+    assert.equal(await restarted.claim(other, { workerId: 'other-worker' }), null)
+    assert.equal((await restarted.maintenance('status')).busy, 2)
+    await restarted.completeOutbox(project.id, { id: delivery.id, leaseToken: delivery.leaseToken })
+    await restarted.recordTurnSettled(claim, { outcome: 'attention', detail: 'Waiting for an answer' })
+    const waiting = await restarted.read(project.id, 'T1')
+    assert.equal(waiting.attentionKind, 'awaiting_input')
+    assert.ok(waiting.threadId)
+    assert.deepEqual(await restarted.maintenance('on'), { enabled: true, busy: 0, jobs: 0, uncertain: 0, deliveries: 0 })
+    assert.equal(await restarted.leaseOutbox(project.id), null)
+    await restarted.lead(project.id, 'send_ticket_input', {
+      requestId: 'relay', ticketId: 'T1', sequence: 0, questionId: 'q', text: 'Confirmed',
+    })
+    assert.equal(await restarted.claim(project, { workerId: 'candidate' }), null)
+    await restarted.maintenance('off')
+    assert.ok(await restarted.leaseOutbox(project.id))
+    const resumed = await restarted.claim(project, { workerId: 'candidate' })
+    assert.ok(resumed)
+    assert.equal(resumed.ticket.threadId, waiting.threadId)
+    assert.equal(await restarted.claim(project, { workerId: 'duplicate' }), null)
+  } finally {
+    await engine.maintenance('off')
+    await pool.query('DELETE FROM rakazo_projects WHERE id = ANY($1)', [[project.id, other.id]])
+    await pool.end()
+  }
+})
+
+test('maintenance observes lost dispatch until the operator reconciles it', { skip: !url }, async () => {
+  const pool = new Pool({ connectionString: url })
+  const engine = new Engine(pool)
+  const project = { id: randomUUID(), maxConcurrent: 1 }
+  try {
+    await migrate(pool)
+    await engine.lead(project.id, 'approve_plan', { requestId: 'plan', revision: 0, tickets: [item] })
+    const claim = await engine.claim(project, { workerId: 'old-worker' })
+    assert.ok(claim)
+    await engine.recordPrepared(claim, { baseSha })
+    assert.equal(await engine.beginDispatch(claim), true)
+    await engine.maintenance('on')
+    await engine.renewClaim(claim, 30)
+    await pool.query('SELECT pg_sleep(0.08)')
+    assert.equal((await engine.maintenance('status')).busy, 1)
+    assert.equal(await engine.claim(project, { workerId: 'recovery' }), null)
+    assert.deepEqual(await engine.maintenance('status'), { enabled: true, busy: 1, jobs: 0, uncertain: 1, deliveries: 0 })
+    const ticket = await engine.read(project.id, 'T1')
+    await engine.reconcileDispatch(project.id, { requestId: 'resolve', ticketId: 'T1', revision: ticket.revision,
+      outcome: 'not_started', detail: 'Operator verified no Cloud dispatch' })
+    assert.equal((await engine.maintenance('status')).busy, 0)
+  } finally {
+    await engine.maintenance('off')
+    await pool.query('DELETE FROM rakazo_projects WHERE id = $1', [project.id])
+    await pool.end()
+  }
+})
+
+test('a concurrent worker claim is counted by maintenance or held until dispatch resumes', { skip: !url }, async () => {
+  const pool = new Pool({ connectionString: url })
+  const engine = new Engine(pool)
+  const project = { id: randomUUID(), maxConcurrent: 1 }
+  try {
+    await migrate(pool)
+    await engine.lead(project.id, 'approve_plan', { requestId: 'plan', revision: 0, tickets: [item] })
+    const [claim, drain] = await Promise.all([
+      engine.claim(project, { workerId: 'competing' }), engine.maintenance('on'),
+    ])
+    assert.equal(drain.busy, claim ? 1 : 0)
+    assert.equal(await engine.claim(project, { workerId: 'after-on' }), null)
+    if (claim) {
+      await engine.recordPrepared(claim, { baseSha })
+      assert.equal(await engine.beginDispatch(claim), false)
+    }
+    assert.equal((await engine.maintenance('status')).busy, 0)
+    await engine.maintenance('off')
+    assert.ok(await engine.claim(project, { workerId: 'after-off' }))
+  } finally {
+    await engine.maintenance('off')
+    await pool.query('DELETE FROM rakazo_projects WHERE id = $1', [project.id])
+    await pool.end()
+  }
+})
+
 test('engine lifecycle is durable across competing workers, grants, review and recovery', { skip: !url }, async () => {
   const pool = new Pool({ connectionString: url })
   const engine = new Engine(pool)

@@ -37,7 +37,7 @@ export async function executeClaim(engine: Engine, project: Project, claim: Clai
       JSON.stringify({ id: claim.ticket.id, outcome: claim.ticket.description, title: claim.ticket.title,
         deliverable: claim.ticket.deliverable, acceptance: claim.ticket.acceptance }),
     ].join('\n')
-    await engine.beginDispatch(claim)
+    if (!await engine.beginDispatch(claim)) return
     dispatching = true
     log('cloud_dispatch', fields)
     const settled = await launch({ environment: project.cloudEnvironment, threadId: claim.ticket.threadId, prompt, signal,

@@ -30,6 +30,11 @@ function conflict(message: string): never {
   throw new EngineError('conflict', message)
 }
 
+async function maintenanceEnabled(client: PoolClient): Promise<boolean> {
+  const { rows } = await client.query('SELECT enabled FROM rakazo_maintenance WHERE singleton FOR SHARE')
+  return z.boolean().parse(rows[0]?.enabled)
+}
+
 function lookup(state: ProjectState, id: string): StoredTicket {
   const ticket = state.tickets.find(ticket => ticket.id === id)
   if (!ticket) throw new EngineError('not_found', 'Ticket does not exist')
@@ -126,6 +131,23 @@ function validatePlan(tickets: PlanTicket[]): void {
 
 export class Engine {
   constructor(private readonly pool: Pool) {}
+
+  async maintenance(action: 'on' | 'off' | 'status') {
+    return transaction(this.pool, async client => {
+      if (action !== 'status') {
+        await client.query('UPDATE rakazo_maintenance SET enabled = $1 WHERE singleton', [action === 'on'])
+      }
+      const enabled = await maintenanceEnabled(client)
+      const { rows } = await client.query<{jobs: number; uncertain: number; deliveries: number}>(`
+        SELECT count(*) FILTER (WHERE ticket ? 'job')::int AS jobs,
+               count(*) FILTER (WHERE ticket ? 'uncertainRunId')::int AS uncertain,
+               (SELECT count(*)::int FROM rakazo_projects, jsonb_array_elements(state->'outbox') AS item
+                WHERE NOT item ? 'doneAt' AND (item->>'expiresAt')::timestamptz > now()) AS deliveries
+        FROM rakazo_projects, jsonb_array_elements(state->'tickets') AS ticket`)
+      const { jobs, uncertain, deliveries } = rows[0]
+      return { enabled, busy: jobs + uncertain + deliveries, jobs, uncertain, deliveries }
+    })
+  }
 
   async registerProject(projectId: string, binding?: ProjectBinding): Promise<void> {
     if (!binding) {
@@ -269,6 +291,7 @@ export class Engine {
         enqueue(state, ticket, 'attention', ticket.detail, now)
       }
 
+      if (await maintenanceEnabled(client)) return null
       if (state.tickets.filter(ticket => ticket.job).length >= project.maxConcurrent) return null
       if (globalLimit !== undefined) {
         const { rows } = await client.query(
@@ -316,11 +339,17 @@ export class Engine {
     })
   }
 
-  async beginDispatch(claim: ClaimIdentity): Promise<void> {
-    await this.mutate(claim.projectId, (state, _client, now) => {
-      const { job } = activeJob(state, claim, now)
+  async beginDispatch(claim: ClaimIdentity): Promise<boolean> {
+    return this.mutate(claim.projectId, async (state, client, now) => {
+      const { ticket, job } = activeJob(state, claim, now)
       if (job.phase.kind !== 'prepared') conflict('Dispatch can start once for a prepared run')
+      if (await maintenanceEnabled(client)) {
+        delete ticket.job
+        ticket.status = 'queued'
+        return false
+      }
       job.phase = { kind: 'dispatching', baseSha: job.phase.baseSha }
+      return true
     })
   }
 
@@ -634,7 +663,8 @@ export class Engine {
   }
 
   async leaseOutbox(projectId: string, { leaseMs = 60_000, kinds }: {leaseMs?: number; kinds?: OutboxItem['kind'][]} = {}): Promise<OutboxItem | null> {
-    return this.mutate(projectId, (state, _client, now) => {
+    return this.mutate(projectId, async (state, client, now) => {
+      if (await maintenanceEnabled(client)) return null
       const item = state.outbox.find(item => !item.doneAt &&
         (!kinds || kinds.includes(item.kind)) &&
         (!item.expiresAt || Date.parse(item.expiresAt) <= now.getTime()))

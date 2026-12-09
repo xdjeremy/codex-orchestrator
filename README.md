@@ -4,6 +4,8 @@ Run one orchestrator beside self-hosted Rakazo. Give each project a lead bot, a 
 
 **Release status.** This checkout is ready for the first disposable-project trial. It implements planning, Cloud dispatch, callback authentication, questions, steering, notifications, and patch review. A code approval records the exact reviewed revision and digest. The GitHub draft-PR publisher and merge poller are pending the first successful hosted round trip. A code prerequisite stays blocked at approval. An accepted investigation can release its dependents today. Use the acceptance procedure below before onboarding a production board.
 
+**Start here.** [Install a release on the VPS](#first-install-on-the-vps), [run one disposable ticket in Rakazo](#prompt-for-rakazo-to-run-the-first-live-test), or [update an installed release](#update-an-installed-release).
+
 ## How it works
 
 | Component | Owns |
@@ -49,13 +51,13 @@ only the worker callback prefix to the orchestrator.
 Set up the pinned worker kit and pstack in the target repo, Cloud HTTP
 secret, GitHub App, signed lead webhook, database, and worker Codex login.
 Put Rakazo's API and worker on the shared network using the supplied overlay.
-Check service health and the callback route. Report the deployed commit,
+Check service health and the callback route. Report the deployed release,
 project slug, and private MCP URL. Ask me to complete any account login
 or admin UI step that needs my access. Keep secret values out of chat.
 
 During the trial I will tell you when the ticket is waiting for input.
-At that point restart only orchestrator-worker, confirm it is healthy,
-and tell me when the lead can continue.
+At that point run sudo rakazo-orch restart, confirm it is healthy, and
+tell me when the lead can continue.
 ```
 
 ### Connect the lead in Rakazo
@@ -91,85 +93,97 @@ Once the operator confirms the restart, answer the lead with `Rakazo received th
 
 ## First install on the VPS
 
-Prerequisites are Docker with Compose, access to the existing Rakazo reverse proxy, a ChatGPT account authorized for the target Codex Cloud environment, and a disposable GitHub repository. These examples use Rakazo v0.22.0, Codex CLI 0.175.0, and pstack v0.9.180. The worker image installs its own CLI. [Rakazo integrations](https://github.com/elie222/rakazo/blob/v0.22.0/docs/self-host-integrations.md#mcp-servers) · [Codex Cloud CLI flags](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/utils/cli/src/cloud_options.rs)
+SSH into the Linux VPS running Rakazo. The supported installer uses rootful Docker Engine, Docker Compose v2.20 or newer, Python 3.8+, OpenSSL, curl and the standard Linux checksum utilities. Use a host administrator account with sudo. The release supports Linux AMD64 and ARM64. The VPS downloads prebuilt images. The same private Docker network and existing Rakazo HTTPS address serve every project.
 
-### 1. Configure one disposable project
+**Have these ready for the first ticket.** Create an empty disposable Rakazo project and its lead bot. Enable the lead's webhook routine and save its HTTPS URL and signing secret. Choose a disposable GitHub repository with a default branch and at least one commit. Install a GitHub App on that repository with Metadata read and Contents read, and have its App ID, installation ID and private PEM file available. Create the Codex Cloud environment for that repository and copy its published environment ID. The person completing device login needs access to that environment. [Rakazo webhook routines](https://github.com/elie222/rakazo/blob/v0.22.0/docs/routines.md#webhook)
 
-From a fresh checkout, prepare the local configuration. Each example secret path belongs to the service that reads it.
+### 1. Install a release over SSH
+
+Download the launcher from the exact release, check its SHA-256, then run it. This example installs v0.1.0. Run the block in a shell with `set -e` so a failed check stops installation. For a reverse proxy running in Docker, change `--proxy host` to `--proxy container` before the first run. [GitHub releases](https://github.com/xdjeremy/codex-orchestrator/releases)
 
 ```sh
-umask 077
-cp .env.example .env
-cp config/projects.example.json config/projects.json
-mkdir -p secrets/api/example-project secrets/worker/example-project smoke-evidence
-openssl rand -hex 32 > secrets/api/example-project/lead-token
-openssl rand -hex 32 > secrets/api/example-project/worker-key
+(
+  set -eu
+  version=v0.1.0
+  base="https://github.com/xdjeremy/codex-orchestrator/releases/download/$version"
+  work=$(mktemp -d)
+  cd "$work"
+  curl -fsSLO "$base/rakazo-orch"
+  curl -fsSLO "$base/SHA256SUMS"
+  awk '$2 == "rakazo-orch" { print }' SHA256SUMS > launcher.sha256
+  sha256sum --check launcher.sha256
+  sudo install -m 0755 rakazo-orch /usr/local/bin/rakazo-orch
+  sudo rakazo-orch install "$version" --proxy host
+)
 ```
 
-Set the two password fields in `.env` to separate outputs of `openssl rand -hex 32`. The dedicated PostgreSQL database is `orchestrator`. Migrations and application connections use the `orchestrator` role. The bootstrap administrator is used inside the database container. The example password format is URL-safe.
+Enter the project slug, GitHub repository and branch, Cloud environment ID, concurrency, GitHub App details, PEM path and webhook details when prompted. The installer generates database credentials, a project bearer token, and a separate worker key. Complete Codex device login in the browser when prompted. The worker image includes CLI 0.175.0. Repeating the install command finishes an interrupted setup. If a GHCR pull returns `denied`, authenticate Docker as the same operator using a GitHub account with package read access, or ask the maintainer to make both image packages public. [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
 
-Edit the example entry in `config/projects.json`. Keep `id` stable. Set the actual GitHub `owner/repo`, default branch, published Cloud environment ID, maximum concurrent tickets, GitHub App and installation IDs, and the lead bot's HTTPS webhook URL. The database binds the project ID to that repository, branch, and environment. To onboard a second project, add a second entry and create separate credential directories and a distinct lead bot. One deployment and database serve both.
+```sh
+sudo rakazo-orch status
+sudo rakazo-orch compose run --rm --no-deps orchestrator-worker codex login status
+```
 
-| File | Contents |
-| --- | --- |
-| `secrets/api/<id>/lead-token` | Bearer token for this lead's MCP connection. |
-| `secrets/api/<id>/worker-key` | Value of the Cloud environment's project-specific HTTP secret. |
-| `secrets/worker/<id>/github.pem` | Private PEM key for the installed GitHub App. Grant repository Metadata read and Contents read for the initial trial. Limit installation access to the intended repositories. |
-| `secrets/worker/<id>/webhook-secret` | The signing secret issued by the Rakazo lead's webhook routine. |
-
-Create the webhook routine on the engineering lead in Rakazo, enable it, and copy its actual URL and signing secret. The expected URL looks like `https://rakazo.example.com/api/v1/bots/<botId>/webhook`. The worker signs the event ID, Unix timestamp, and raw JSON bytes. An ignored event remains queued for retry. The worker can notify after the original MCP call has finished. [Rakazo webhook routines](https://github.com/elie222/rakazo/blob/v0.22.0/docs/routines.md#webhook)
-
-Linux containers run as UID/GID 1000. Make the secret directories and files accessible to this UID (directories 0700, files 0600). Make `config/projects.json` readable to UID 1000 and the smoke evidence directory writable by it. Keep the configuration, credentials, evidence and backups outside version control. Store the downloaded GitHub PEM intact.
+Check that the API, worker, and database are healthy. The installer stores project configuration and credentials in `/opt/rakazo-orchestrator`, and the active release under `/opt/rakazo-orchestrator/current`. Docker volumes hold PostgreSQL, patches and Codex login. The installer checks ownership before using an existing Compose deployment. An older source-based installation should use its existing recovery instructions and an isolated restore rehearsal before moving data into a managed deployment.
 
 ### 2. Prepare the target repository and Cloud environment
 
-Run the installer on a checkout of the **target project**. It verifies the upstream release commit, installs the pinned skill directories under `.agents/skills/`, and copies the helper, workflow, license and provenance under `.rakazo/`. It checks for conflicting local files before copying. Integrate the pstack role values in this repository's `AGENTS.md` with the target project's existing instructions, then review and commit the worker kit to the target's default branch. Save or rebuild the Cloud environment against that repository. [pstack release](https://github.com/michael-denyer/pstack-claude/releases/tag/v0.9.180)
+On a checkout of the **disposable target repository**, review and commit the pinned worker kit to its default branch. With the checkout on the VPS, run the following as the repo owner using the kit from the installed release. If the checkout belongs on your workstation, use `scripts/install-worker-kit.sh` from the same release tag there.
 
 ```sh
-scripts/install-worker-kit.sh /path/to/disposable-project
+# From an administrative shell with access to the installed release and this checkout
+/opt/rakazo-orchestrator/current/scripts/install-worker-kit.sh /path/to/disposable-project
+git -C /path/to/disposable-project status --short
 ```
 
-Enable agent internet access to the existing Rakazo HTTPS host on port 443, including POST. Configure `RAKAZO_WORKER_ORIGIN=https://rakazo.example.com` as an environment variable. Configure **HTTP network secret** `RAKAZO_WORKER_SECRET` with the value in `worker-key` and allow it only on this hostname. The worker uses the placeholder provided by Cloud and sends it in `X-Orchestrator-Project-Key`. Cloud substitutes the secret at the allowed origin. Python 3.8+ and Git must be available. [Codex Cloud environments and network secrets](https://learn.chatgpt.com/docs/environments/cloud-environments#configure-environment-variables-and-network-secrets)
+The kit includes the Cloud callback helper under `.rakazo/` and pins pstack v0.9.180 under `.agents/skills/`. Integrate the role values from the release's `AGENTS.md` with the target's existing instructions. Commit and push the reviewed kit, then save or rebuild the Cloud environment against that repository. [pstack release](https://github.com/michael-denyer/pstack-claude/releases/tag/v0.9.180)
 
-Each turn claims a short-lived, project- and run-bound grant using a single-use nonce. The helper checks the GitHub remote, HEAD, pinned skills and initial working tree before editing. A resumed turn checks the original base and ticket binding and can retain edits. The worker uses the stored UUID on resume. If the hosted checkout has drifted, the turn reports attention for inspection.
+In Codex Cloud, allow HTTPS POST to your existing Rakazo host. Set the environment variable `RAKAZO_WORKER_ORIGIN` to that origin, for example `https://rakazo.example.com`. Set the **HTTP network secret** `RAKAZO_WORKER_SECRET` for that host to the value from `/opt/rakazo-orchestrator/secrets/api/<slug>/worker-key`. The helper uses Python 3 and Git. Keep the secret in the provider's secret field. [Codex Cloud network secrets](https://learn.chatgpt.com/docs/environments/cloud-environments#configure-environment-variables-and-network-secrets)
 
-### 3. Start the services and connect the existing proxy
+### 3. Connect the existing Rakazo proxy and private network
+
+On a host-based Caddy proxy, merge the worker handler from `/opt/rakazo-orchestrator/current/deploy/Caddyfile.host.example` into your existing Rakazo site before its catch-all. Its upstream is `127.0.0.1:8787`. For a Docker proxy, attach **only the proxy service** to the installer's external network `orchestrator-callback-proxy` and use `deploy/Caddyfile.container.example`. Its upstream is `orchestrator-callback:8787`. For either proxy, forward only `/orchestrator/worker/v1/*`, strip `X-Orchestrator-Project-Key` from other upstream requests on that hostname, preserve existing route/auth behavior and omit callback bodies and credentials from logs. Validate and reload the proxy.
+
+From your existing Rakazo checkout, include the release's network overlay with your usual Compose files. This example uses Rakazo's image-based deployment. Keep any other production overlays in their existing order.
 
 ```sh
-docker network create --internal orchestrator-rakazo
-docker compose build
-docker compose run --rm --no-deps orchestrator-worker codex login --device-auth
-docker compose run --rm --no-deps orchestrator-worker codex login status
-docker compose up -d
-docker compose ps -a
-docker compose logs migrate
+sudo docker compose --env-file .env -f docker-compose.images.yml \
+  -f /opt/rakazo-orchestrator/current/deploy/rakazo.network.yaml up -d api worker
 ```
 
-Enable device-code authentication for the account if required, then complete the CLI's browser prompt. Login state lives in the worker-only `codex-auth` volume. The migration service runs before both services on startup. To apply migrations explicitly on an existing instance, run `docker compose run --rm migrate`. A successful migration exits with code 0.
+The overlay enables `MCP_ALLOW_PRIVATE_ENDPOINT=true` on the Rakazo API and worker and joins both to `orchestrator-rakazo`. If they use an outbound HTTP proxy, add `orchestrator-api` to `NO_PROXY`. From outside the VPS, a POST without credentials to `https://YOUR-RAKAZO-HOST/orchestrator/worker/v1/updates` should return 401. The public callback listener has no route to the private MCP tools. [Rakazo integration policy](https://github.com/elie222/rakazo/blob/v0.22.0/docs/self-host-integrations.md#mcp-servers)
 
-For a host-based Caddy proxy, merge the worker path handler from `deploy/Caddyfile.host.example` into the **existing Rakazo site** before its catch-all. Preserve your current upstream targets and existing API/web routing. Strip `X-Orchestrator-Project-Key` from every other upstream on the same hostname. Leave the normal Rakazo Authorization handling intact. Treat callback headers and bodies as credentials in access logs and traces.
+### 4. Connect the lead and run one ticket
 
-For a containerized proxy, create the external network `docker network create --internal orchestrator-callback-proxy`. Add the network to your proxy service's Compose configuration, and start the orchestrator using `docker compose -f compose.yaml -f deploy/compose.callback-proxy.yaml up -d`. The upstream in `deploy/Caddyfile.container.example` is `orchestrator-callback:8787`. Use the same Compose overlays on later updates. Reload the existing proxy after validating its configuration.
+In Rakazo's MCP integrations, use `http://orchestrator-api:8080/mcp/<slug>`. Enter the contents of `/opt/rakazo-orchestrator/secrets/api/<slug>/lead-token` in the bearer-token field. Select **Verify and add**, then **Use in this bot**, and choose the disposable project's lead. Ask it to call `list_work`. A fresh project returns revision 0 and an empty ticket list. Paste the [one-ticket prompt](#prompt-for-rakazo-to-run-the-first-live-test) into that chat.
 
-### 4. Connect the Rakazo lead
+When the lead reports the worker's question, save the ticket ID and Cloud UUID. Over SSH run `sudo rakazo-orch restart`. It waits for active work to settle. Once you have a later tagged release, you can exercise the same trial with `sudo rakazo-orch update VERSION` at this point. After the command reports healthy, answer in Rakazo, send the separate correction, and check the final diff and both lines of verification output. The original UUID and the lead token should still work. The first live trial ends at patch review.
 
-From the Rakazo checkout, use your normal Compose file and add the supplied network overlay. The example assumes the image-based deployment. If Rakazo has other overlays, include them in the same order you normally use.
+For another project, run `sudo rakazo-orch project add`. It collects a separate project binding and credentials, drains dispatch and reloads both services. Prepare that repo's kit, Cloud environment, webhook and lead connection using steps 2 and 4.
+
+## Update an installed release
+
+Choose a published version. For example, when v0.1.1 is available:
 
 ```sh
-docker compose --env-file .env -f docker-compose.images.yml \
-  -f /absolute/path/to/codex-orchestrator/deploy/rakazo.network.yaml up -d api worker
+sudo rakazo-orch update v0.1.1
+sudo rakazo-orch status
 ```
 
-This enables `MCP_ALLOW_PRIVATE_ENDPOINT=true` on both Rakazo services and connects them to the private orchestrator network. This is a deployment-wide Rakazo setting for this trusted installation. If these services use an outbound HTTP proxy, include `orchestrator-api` in `NO_PROXY`.
+The updater verifies the release archive checksum, pulls the selected API and worker images by digest, and pauses new dispatch. It allows active turns and notification deliveries to settle. The stopped API and worker give it a consistent database and patch backup under `/opt/rakazo-orchestrator/backups/`. It runs pending migrations, recreates the application containers, checks both are healthy, and resumes dispatch. Tags with changes to the worker kit produce a notice to review each target repo. A PostgreSQL service change needs a release-specific database migration.
 
-In Rakazo's MCP integrations, enter `http://orchestrator-api:8080/mcp/example-project` and configure the project's bearer token. Select **Verify and add → Use in this bot** and choose that project's lead. Repeat with the other project's slug and token for its own lead. In the lead's instructions, give it these responsibilities:
+If draining times out, the current release still serves callbacks. Investigate any uncertain Cloud launch, then rerun the **same command**. During an update or restart you can use `sudo rakazo-orch cancel-update` while still draining. After backup begins, the operation records its phase and can resume from that phase. If candidate startup fails, keep the matching backup and rerun after correcting the failure. Use the [recovery procedure](#operations-and-recovery) for a schema rollback. Separately protect an encrypted copy of configuration, secrets and Codex login. These credentials are excluded from the database/patch backup.
+
+**Release a modification.** Develop and test changes in this repository. Push the reviewed commit, then push a new stable `vX.Y.Z` tag. GitHub Actions builds and publishes versioned API and worker images to GHCR and attaches the launcher, release bundle and checksums to the GitHub release. On the first release, set both image packages to Public to allow anonymous pulls. Each VPS operator chooses when to install that version. [Release workflow](.github/workflows/release.yml)
+
+## Lead and worker contracts
+
+Give the engineering lead these instructions in Rakazo:
 
 1. Create and update tickets using the native Rakazo board. Keep each code ticket small enough for one diff review. Identify blockers and the evidence required to accept the result. Linked GitHub issues can supply context. Use the Rakazo ticket ID as the execution key.
 2. Read `list_work`, then call `approve_plan` with the current plan revision and the complete desired ticket set. Priority 1 is highest. Return eligible and waiting tickets to the requester.
 3. On a wake-up, call `get_work`. Make routine engineering decisions within delegated authority. For a product or scope decision, ask the requester in Rakazo, then relay the answer with `send_ticket_input`, the question ID, and the latest input sequence. Use the same tool without a question ID for steering.
 4. Inspect the exact bytes and checks with `get_review_evidence`. Request changes or approve the exact revision and digest with `record_review`. A later correction or different artifact requires another review. In this release the ticket then stays approved.
-
-## Lead and worker contracts
 
 | Lead tool | Required information or result |
 | --- | --- |
@@ -191,7 +205,7 @@ npm ci
 PG_TEST_URL=postgresql://tester:localonly@127.0.0.1:5432/disposable scripts/local-smoke.sh
 ```
 
-**Hosted acceptance.** Use a disposable project, two existing board tickets, an enabled webhook routine, and a second project with its own lead for the isolation check. Adapt the IDs in `deploy/smoke/plan.json` to match the board. The first is a code change that asks for the desired wording. The second verifies the merged note. Save observed Cloud UUIDs, return events and artifact digests privately under `smoke-evidence/`.
+**Extended two-ticket test for a development checkout.** The smoke CLI below uses the source checkout, its development Compose configuration, project settings and credentials. For a release installation use the one-ticket lead prompt above. Use a disposable project, two existing board tickets, an enabled webhook routine, and a second project with its own lead for the isolation check. Adapt the IDs in `deploy/smoke/plan.json` to match the board. The first is a code change that asks for the desired wording. The second verifies the merged note. Save observed Cloud UUIDs, return events and artifact digests privately under `smoke-evidence/`.
 
 ```sh
 export SMOKE_PROJECT=example-project
@@ -224,6 +238,8 @@ smoke review --apply example-project --ticket SMOKE-1 --request-id review-1 \
 From outside the VPS, requesting the worker updates route without credentials should return 401. The public callback listener must return 404 for `/mcp/<project>`. On the shared hostname that path may reach the normal Rakazo site, so verify with an actual MCP handshake that no lead tools are listed. A missing or invalid worker key, token, or project grant must never yield another run's instructions.
 
 ## Operations and recovery
+
+For a managed installation, use `sudo rakazo-orch compose` wherever a command below starts with `docker compose`. This selects the installed files, credentials, volumes and saved proxy overlay. For a source checkout, use its normal Compose files.
 
 - **Health and backlog.** Use `docker compose ps`, `docker compose logs --since 30m orchestrator-api orchestrator-worker`, and `docker compose exec -T orchestrator-api node dist/operator.js status example-project`. Status includes queued outbox counts by kind. Log events identify claims, Cloud thread bindings, callback failures and delivery retries. A failed notification is leased again using its original event ID. Review lead notification settings if the webhook returns an ignored acknowledgement.
 - **Codex login.** A ticket reporting `auth_required` needs an account renewal. Run the device login and status commands from first install, then resume the ticket at its current revision. Rotate lead or worker secrets in the respective private stores, update the matching Rakazo or Cloud configuration and recreate the API. Keep the signing secret in sync with its Rakazo routine.
@@ -260,7 +276,7 @@ docker compose run --rm --no-deps -T --entrypoint tar orchestrator-api \
 docker compose run --rm migrate
 ```
 
-Inspect ticket state and a saved artifact before starting a restored worker. Keep only one deployment dispatching for each production project. For an upgrade, drain, back up, record the current revision, build the new images, apply migrations and bring up the services. Verify the private connection, callback isolation, and pending attention states. For rollback, stop the upgraded services and restore the matching pre-upgrade database and artifacts with the previous image revision. Restart dispatch after checking Cloud for work accepted since the backup.
+Inspect ticket state and a saved artifact before starting a restored worker. Keep only one deployment dispatching for each production project. For managed upgrades use `rakazo-orch update`. Verify the private connection, callback isolation, and pending attention states. For rollback, stop the upgraded services and restore the matching pre-upgrade database and artifacts with the previous image revision. Managed pre-upgrade backups contain `VERSION`, `state.dump` and `artifacts.tar`; they capture the database with maintenance enabled. Restore on a separate Docker host or isolated project using the previous release bundle and matching credentials. Confirm the old worker is stopped, reconcile any Cloud work accepted since the snapshot, and only then run `node dist/operator.js maintenance off` in the restored API container to reopen dispatch.
 
 ## After the hosted trial
 
