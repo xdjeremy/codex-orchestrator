@@ -30,6 +30,49 @@ existing Rakazo HTTPS host /orchestrator/worker/v1/* ──► callback listener
 
 **No new hostname or DNS record is needed.** Port 8080 stays unpublished. A host reverse proxy reaches the callback listener at 127.0.0.1:8787. A container proxy can use its own private bridge. The public callback listener has no MCP route. Repository checks run in Cloud. The VPS runs the orchestration services.
 
+## Prompt for Rakazo to run the first live test
+
+Send this to the Rakazo bot that can administer the VPS and connect the disposable project's engineering lead. The lead can approve one ticket directly over MCP. The separate `smoke plan` and `smoke verify` commands below exercise a two-ticket dependency.
+
+```text
+Set up https://github.com/xdjeremy/codex-orchestrator beside Rakazo on my
+existing VPS and run the first live Codex Cloud test with one disposable ticket.
+
+1. Inspect the current deployment and follow the repo README. Use the existing
+   HTTPS hostname and proxy, preserve Rakazo's routes, and keep port 8080
+   private. Expose only the worker callback path. Confirm Rakazo still works.
+   Use existing access first. If you need a host or project identifier, a
+   device login, or a credential installed, ask me for that specific step.
+   Keep secret values out of chat, tickets, logs, and Git.
+
+2. Use an empty disposable Rakazo project, a separate disposable GitHub repo,
+   and its published Cloud environment. Install the pinned worker kit and pstack
+   on that repo's default branch. Configure the project's Cloud HTTP secret,
+   GitHub App, and signed lead webhook. Start the Compose services and verify
+   the worker's Codex login. Connect the lead at
+   http://orchestrator-api:8080/mcp/<project> using “Verify and add” then
+   “Use in this bot”. Confirm it can list the seven tools.
+
+3. Create one board ticket to add smoke-note.txt. Require the hosted agent to
+   ask which sentence to write before editing, then check the final file.
+   Have the lead read list_work and call approve_plan with the actual ticket
+   ID, current plan revision, code deliverable, and no dependencies.
+
+4. When the signed webhook wakes the lead and get_work shows awaiting_input,
+   record the Cloud thread UUID. Restart only orchestrator-worker and verify
+   the UUID is unchanged. Answer the actual question via send_ticket_input
+   with “Rakazo received the answer.” Then send a separate correction to add
+   a second line, “Correction received.” Use the current sequence for each.
+   If the first patch is already in review, send the correction before approval.
+
+5. Use get_review_evidence to inspect the corrected patch and check output.
+   Leave the ticket in review. Report the deployed commit, ticket link or ID,
+   Cloud UUID before and after restart, acknowledged sequence, artifact
+   revision and SHA-256, and the check showing both lines. If dispatch is
+   uncertain, preserve the ticket and report the last confirmed event before
+   attempting another launch.
+```
+
 ## First install on the VPS
 
 Prerequisites are Docker with Compose, access to the existing Rakazo reverse proxy, a ChatGPT account authorized for the target Codex Cloud environment, and a disposable GitHub repository. These examples use Rakazo v0.22.0, Codex CLI 0.175.0, and pstack v0.9.180. The worker image installs its own CLI. [Rakazo integrations](https://github.com/elie222/rakazo/blob/v0.22.0/docs/self-host-integrations.md#mcp-servers) · [Codex Cloud CLI flags](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/utils/cli/src/cloud_options.rs)
