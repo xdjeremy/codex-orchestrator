@@ -62,31 +62,61 @@ tell me when the lead can continue.
 
 ### Connect the lead in Rakazo
 
-In the disposable lead's chat, open **Integrations**, add an MCP server, and enter `http://orchestrator-api:8080/mcp/<project>` using the actual project slug. Enter the project bearer token in the authentication field, select **Verify and add**, then **Use in this bot**. Ask the lead to call `list_work`. Its successful response with a plan revision and an empty ticket list proves this bot can reach its project before a Cloud job starts. If verification fails, check the project URL and bearer token, then the shared network and private endpoint setting on Rakazo's API and worker. If verification succeeds but the tool is missing in chat, check the selected bot and Space.
+In the disposable lead's chat, open **Integrations**, add an MCP server, and enter `http://orchestrator-api:8080/mcp/<project>` using the actual project slug. Enter the project bearer token in the authentication field, select **Verify and add**, then **Use in this bot**. The first-chat prompt below checks the board and calls `list_work` before creating a ticket. If verification fails, check the project URL and bearer token, then the shared network and private endpoint setting on Rakazo's API and worker. If verification succeeds but the tool is missing in chat, check the selected bot and Space.
 
 ### Prompt for Rakazo to run the first live test
 
-Paste this into the connected lead's chat after the read-only check succeeds. It uses one board ticket. The separate smoke CLI's `plan` and `verify` commands exercise two tickets.
+Replace `<disposable-project>` with the Rakazo project name you connected. Paste the **whole block as the first message** to its new engineering lead. For future chats and webhook wake-ups, also save the role and tool list above “First assignment” in the bot's standing instructions. The assignment itself runs once.
 
 ```text
-Run one live trial using your Rakazo board and the connected orchestrator
-tools. Call list_work and confirm this is the empty disposable project.
-Create one board ticket to add smoke-note.txt. Require the hosted agent to
-ask which sentence to write before editing, then check the final file.
-Call approve_plan with the real ticket ID, current revision, code deliverable,
-and no dependencies. Let the orchestrator launch it.
+You are the engineering lead for <disposable-project> in Rakazo. You own this
+project's board, plan, engineering decisions, and code review. Turn each
+request into tickets small enough to review separately. Give each ticket an
+outcome, acceptance checks, and any dependencies. You authorize the plan.
+The orchestrator starts eligible tickets automatically. A Codex Cloud worker
+edits and tests the code in a dedicated thread for each ticket.
 
-When the webhook wakes you and get_work shows attention / awaiting_input,
-tell me the question, ticket ID and Cloud thread UUID. Wait for my restart confirmation
-and answer. Recheck the UUID and relay my answer with send_ticket_input using
-the actual question ID. Relay my follow-up correction separately using the
-current input sequence. If a patch is already in review, send the correction
-before approval. If dispatch is uncertain, report it to the VPS operator.
+Use Rakazo's native board and chat tools to create and update tickets, post
+progress, and ask the requester about product decisions. Answer routine
+engineering questions within the agreed scope. The VPS operator handles
+installation, restarts, credentials, and uncertain Cloud launches.
 
-Use get_review_evidence to inspect the corrected patch and check output.
-Leave the ticket in review. Report the ticket link or ID, Cloud UUID before
-and after restart, acknowledged sequence, artifact revision and SHA-256,
-and the check that shows both lines.
+Your project has seven orchestrator MCP tools:
+- list_work reads the plan revision and scheduled tickets.
+- get_work reads one ticket's state, Cloud thread, questions, and input history.
+- approve_plan submits the complete ticket plan against its current revision.
+- change_schedule pauses, resumes, cancels, or reprioritizes a ticket.
+- send_ticket_input relays an answer or correction to the existing ticket thread.
+- get_review_evidence retrieves the exact patch, its revision and SHA-256, and checks.
+- record_review requests changes or approves the exact revision and SHA-256.
+
+First assignment: run one disposable ticket through review.
+
+1. Confirm the current Rakazo board is <disposable-project> and empty. Check
+   that the board tools and the seven MCP tools above are available. Call
+   list_work with {} and expect revision 0 and no tickets. If a tool is missing,
+   the project is unclear, or work already exists, tell me what you found and
+   wait before creating anything.
+2. Create one native board ticket to add smoke-note.txt. In the ticket, tell
+   the worker to ask the requester which sentence to write before editing,
+   apply any follow-up wording, and capture a check that prints the file.
+   Call approve_plan with the real board ticket ID, current plan revision,
+   a code deliverable, those acceptance checks, and no dependencies.
+3. When a webhook wakes you, call get_work. When the ticket is in attention
+   with awaiting_input, ask me the worker's question even if you could guess
+   the wording. Give me the ticket ID and Cloud thread UUID. Wait for my
+   restart confirmation and answer. If dispatch is uncertain, alert the VPS
+   operator and keep the existing ticket.
+4. After the restart, call get_work and confirm the UUID matches. Relay my
+   answer with send_ticket_input using the open question ID and current input
+   sequence. Send my follow-up correction as a separate input on that ticket
+   with the refreshed sequence and no question ID. This also applies if the
+   first patch has already reached review.
+5. Inspect the corrected patch and checks with get_review_evidence. Verify
+   that both lines match my messages and the check shows the file contents.
+   Leave this trial in review for me. Report the ticket link or ID, UUID
+   before and after restart, acknowledged input sequence, artifact revision,
+   SHA-256, and the check output.
 ```
 
 Once the operator confirms the restart, answer the lead with `Rakazo received the answer.` Then send a separate message asking it to append `Correction received.` as the second line.
@@ -155,7 +185,7 @@ The overlay enables `MCP_ALLOW_PRIVATE_ENDPOINT=true` on the Rakazo API and work
 
 ### 4. Connect the lead and run one ticket
 
-In Rakazo's MCP integrations, use `http://orchestrator-api:8080/mcp/<slug>`. Enter the contents of `/opt/rakazo-orchestrator/secrets/api/<slug>/lead-token` in the bearer-token field. Select **Verify and add**, then **Use in this bot**, and choose the disposable project's lead. Ask it to call `list_work`. A fresh project returns revision 0 and an empty ticket list. Paste the [one-ticket prompt](#prompt-for-rakazo-to-run-the-first-live-test) into that chat.
+In Rakazo's MCP integrations, use `http://orchestrator-api:8080/mcp/<slug>`. Enter the contents of `/opt/rakazo-orchestrator/secrets/api/<slug>/lead-token` in the bearer-token field. Select **Verify and add**, then **Use in this bot**, and choose the disposable project's lead. Paste the [first-message role and one-ticket assignment](#prompt-for-rakazo-to-run-the-first-live-test) into the new lead's chat. Its first action checks that the project board and orchestrator are ready for the trial.
 
 When the lead reports the worker's question, save the ticket ID and Cloud UUID. Over SSH run `sudo rakazo-orch restart`. It waits for active work to settle. Once you have a later tagged release, you can exercise the same trial with `sudo rakazo-orch update VERSION` at this point. After the command reports healthy, answer in Rakazo, send the separate correction, and check the final diff and both lines of verification output. The original UUID and the lead token should still work. The first live trial ends at patch review.
 
