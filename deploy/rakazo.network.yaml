@@ -1,0 +1,17 @@
+# Layer after the self-hosted Rakazo Compose file.
+services:
+  api:
+    environment:
+      MCP_ALLOW_PRIVATE_ENDPOINT: "true"
+    networks:
+      - orchestrator
+  worker:
+    environment:
+      MCP_ALLOW_PRIVATE_ENDPOINT: "true"
+    networks:
+      - orchestrator
+
+networks:
+  orchestrator:
+    name: ${ORCHESTRATOR_RAKAZO_NETWORK:-orchestrator-rakazo}
+    external: true

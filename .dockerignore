@@ -1,0 +1,14 @@
+.git
+.audit
+.env
+.env.*
+secrets
+*.pem
+artifacts
+node_modules
+dist
+**/__pycache__
+
+/config/projects.json
+/backups/
+/smoke-evidence/

@@ -1,0 +1,148 @@
+name: codex-orchestrator
+
+x-app: &app
+  init: true
+  security_opt:
+    - no-new-privileges:true
+
+x-db-env: &db-env
+  DATABASE_URL: "postgresql://orchestrator:${ORCHESTRATOR_DB_PASSWORD:?Set a URL-safe database password}@db:5432/orchestrator"
+
+x-app-env: &app-env
+  <<: *db-env
+  PROJECTS_FILE: /config/projects.json
+  ARTIFACT_DIR: /var/lib/orchestrator/artifacts
+
+x-projects: &projects
+  type: bind
+  source: ./config/projects.json
+  target: /config/projects.json
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  db:
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: orchestrator
+      POSTGRES_PASSWORD: ${ORCHESTRATOR_DB_ADMIN_PASSWORD:?Set a separate database admin password}
+      ORCHESTRATOR_DB_PASSWORD: ${ORCHESTRATOR_DB_PASSWORD:?Set a URL-safe database password}
+    networks:
+      - data
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - type: bind
+        source: ./deploy/postgres-init.sh
+        target: /docker-entrypoint-initdb.d/10-orchestrator.sh
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "orchestrator", "-d", "orchestrator"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  migrate:
+    <<: *app
+    build:
+      context: .
+      target: api
+    image: codex-orchestrator-api:local
+    command: ["node", "dist/db.js"]
+    environment: *db-env
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - data
+
+  orchestrator-api:
+    <<: *app
+    build:
+      context: .
+      target: api
+    image: codex-orchestrator-api:local
+    environment:
+      <<: *app-env
+      API_SECRETS_DIR: /run/orchestrator/api
+      MCP_PORT: 8080
+      CALLBACK_PORT: 8787
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      data:
+      ingress:
+      rakazo:
+        aliases:
+          - orchestrator-api
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - *projects
+      - artifacts:/var/lib/orchestrator/artifacts
+      - type: bind
+        source: ./secrets/api
+        target: /run/orchestrator/api
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  orchestrator-worker:
+    <<: *app
+    build:
+      context: .
+      target: worker
+    image: codex-orchestrator-worker:local
+    environment:
+      <<: *app-env
+      WORKER_SECRETS_DIR: /run/orchestrator/worker
+      GLOBAL_CONCURRENCY: ${GLOBAL_CONCURRENCY:-4}
+      POLL_INTERVAL_MS: ${POLL_INTERVAL_MS:-5000}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - data
+      - egress
+    volumes:
+      - *projects
+      - artifacts:/var/lib/orchestrator/artifacts:ro
+      - codex-auth:/home/node/.codex
+      - type: bind
+        source: ./secrets/worker
+        target: /run/orchestrator/worker
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "node", "-e", "const age = Date.now() - require('node:fs').statSync('/tmp/orchestrator-worker-health').mtimeMs; process.exit(age < 120000 ? 0 : 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+networks:
+  data:
+    internal: true
+  # Docker cannot publish a port when all attached networks are internal.
+  ingress:
+  egress:
+  rakazo:
+    name: ${ORCHESTRATOR_RAKAZO_NETWORK:-orchestrator-rakazo}
+    external: true
+
+volumes:
+  postgres-data:
+  artifacts:
+  codex-auth:

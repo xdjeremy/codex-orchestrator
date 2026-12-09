@@ -1,0 +1,12 @@
+# Layer after the orchestrator compose.yaml if the HTTPS proxy runs in Docker.
+services:
+  orchestrator-api:
+    networks:
+      callback-proxy:
+        aliases:
+          - orchestrator-callback
+
+networks:
+  callback-proxy:
+    name: ${ORCHESTRATOR_CALLBACK_PROXY_NETWORK:-orchestrator-callback-proxy}
+    external: true

@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+.audit/
+secrets/
+*.pem
+artifacts/
+.DS_Store
+__pycache__/
+*.pyc
+
+/config/projects.json
+/backups/
+/smoke-evidence/

@@ -1,0 +1,19 @@
+rakazo.example.com {
+	@worker path /orchestrator/worker/v1/*
+	log_skip @worker
+	handle @worker {
+		reverse_proxy orchestrator-callback:8787
+	}
+
+	@rakazoApi path /health /api/* /rpc/*
+	handle @rakazoApi {
+		reverse_proxy api:3100 {
+			header_up -X-Orchestrator-Project-Key
+		}
+	}
+	handle {
+		reverse_proxy web:5173 {
+			header_up -X-Orchestrator-Project-Key
+		}
+	}
+}

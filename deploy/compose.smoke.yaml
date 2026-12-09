@@ -1,0 +1,14 @@
+services:
+  smoke:
+    build:
+      context: .
+      target: smoke
+    profiles: [smoke]
+    networks: [rakazo]
+    environment:
+      RAKAZO_SMOKE_MCP_URL: http://orchestrator-api:8080/mcp/${SMOKE_PROJECT:-example-project}
+      RAKAZO_SMOKE_LEAD_TOKEN_FILE: /run/lead-token
+    volumes:
+      - ./secrets/api/${SMOKE_PROJECT:-example-project}/lead-token:/run/lead-token:ro
+      - ./deploy/smoke:/examples:ro
+      - ./smoke-evidence:/evidence

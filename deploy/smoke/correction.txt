@@ -1,0 +1,1 @@
+Append a second line containing exactly "Correction received." and check both lines.

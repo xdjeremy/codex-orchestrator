@@ -1,0 +1,19 @@
+[
+  {
+    "id": "SMOKE-1",
+    "title": "Add a sample note",
+    "description": "Before editing, use the worker decision helper to ask which short sentence the requester wants in smoke-note.txt. Wait for the answer. Add that sentence and any acknowledged correction. Capture a check that reads the note.",
+    "acceptance": ["smoke-note.txt contains the final wording", "Recorded checks show the actual file content"],
+    "deliverable": "code",
+    "priority": 2,
+    "dependsOn": []
+  },
+  {
+    "id": "SMOKE-2",
+    "title": "Verify the merged sample note",
+    "description": "Inspect smoke-note.txt on the pinned base, run a check, and report the exact sentence as findings.",
+    "acceptance": ["Findings identify the merged sentence and verified commit"],
+    "deliverable": "investigation",
+    "dependsOn": ["SMOKE-1"]
+  }
+]

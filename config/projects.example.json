@@ -1,0 +1,12 @@
+[
+  {
+    "id": "example-project",
+    "repository": "example-org/example-repo",
+    "baseBranch": "main",
+    "cloudEnvironment": "example-environment-id",
+    "maxConcurrent": 1,
+    "githubAppId": "123456",
+    "githubInstallationId": "12345678",
+    "rakazoWebhookUrl": "https://rakazo.example.com/api/v1/bots/example-bot/webhook"
+  }
+]
