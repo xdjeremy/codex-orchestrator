@@ -2,7 +2,7 @@
 
 Run one orchestrator beside self-hosted Rakazo. Give each project a lead bot, a project-scoped MCP credential, a GitHub repository, and a published Codex Cloud environment. Each Rakazo ticket gets its own Cloud thread. Answers, corrections, and review feedback return to that same thread.
 
-**Release status.** This checkout is ready for the first disposable-project trial. It implements planning, Cloud dispatch, callback authentication, questions, steering, notifications, and patch review. A code approval records the exact digest and queues publication. The GitHub draft-PR publisher and merge poller are pending the first successful hosted round trip. A code prerequisite stays blocked at approval. An accepted investigation can release its dependents today. Use the acceptance procedure below before onboarding a production board.
+**Release status.** This checkout is ready for the first disposable-project trial. It implements planning, Cloud dispatch, callback authentication, questions, steering, notifications, and patch review. A code approval records the exact reviewed revision and digest. The GitHub draft-PR publisher and merge poller are pending the first successful hosted round trip. A code prerequisite stays blocked at approval. An accepted investigation can release its dependents today. Use the acceptance procedure below before onboarding a production board.
 
 ## How it works
 
@@ -30,48 +30,64 @@ existing Rakazo HTTPS host /orchestrator/worker/v1/* ──► callback listener
 
 **No new hostname or DNS record is needed.** Port 8080 stays unpublished. A host reverse proxy reaches the callback listener at 127.0.0.1:8787. A container proxy can use its own private bridge. The public callback listener has no MCP route. Repository checks run in Cloud. The VPS runs the orchestration services.
 
-## Prompt for Rakazo to run the first live test
+## First live test with a sandboxed Rakazo lead
 
-Send this to the Rakazo bot that can administer the VPS and connect the disposable project's engineering lead. The lead can approve one ticket directly over MCP. The separate `smoke plan` and `smoke verify` commands below exercise a two-ticket dependency.
+Use an SSH session for installation and the Rakazo lead chat for the ticket. The operator configures the private MCP connection once. When the lead calls a tool, Rakazo's backend sends the authenticated request over the shared Docker network. The lead needs its board tools and the assigned MCP tools. SSH keys, Docker access and deployment secrets stay with the operator. [Rakazo private endpoints](https://github.com/elie222/rakazo/blob/v0.22.0/docs/self-host-integrations.md#mcp-servers) · [Rakazo tool assignment](https://github.com/elie222/rakazo/blob/v0.22.0/docs/integrations.md#choose-which-bots-use-what)
+
+### VPS operator prompt
+
+Send this to a host administrator or paste it into a Codex CLI session on the VPS or a workstation with authorized SSH access.
 
 ```text
-Set up https://github.com/xdjeremy/codex-orchestrator beside Rakazo on my
-existing VPS and run the first live Codex Cloud test with one disposable ticket.
+Deploy https://github.com/xdjeremy/codex-orchestrator beside my existing
+self-hosted Rakazo, following “First install on the VPS” in its README.
+Use an empty disposable Rakazo project, a separate disposable GitHub repo,
+and that repo's published Codex Cloud environment. Use the existing HTTPS
+hostname. Preserve Rakazo's routes, keep MCP port 8080 private, and route
+only the worker callback prefix to the orchestrator.
 
-1. Inspect the current deployment and follow the repo README. Use the existing
-   HTTPS hostname and proxy, preserve Rakazo's routes, and keep port 8080
-   private. Expose only the worker callback path. Confirm Rakazo still works.
-   Use existing access first. If you need a host or project identifier, a
-   device login, or a credential installed, ask me for that specific step.
-   Keep secret values out of chat, tickets, logs, and Git.
+Set up the pinned worker kit and pstack in the target repo, Cloud HTTP
+secret, GitHub App, signed lead webhook, database, and worker Codex login.
+Put Rakazo's API and worker on the shared network using the supplied overlay.
+Check service health and the callback route. Report the deployed commit,
+project slug, and private MCP URL. Ask me to complete any account login
+or admin UI step that needs my access. Keep secret values out of chat.
 
-2. Use an empty disposable Rakazo project, a separate disposable GitHub repo,
-   and its published Cloud environment. Install the pinned worker kit and pstack
-   on that repo's default branch. Configure the project's Cloud HTTP secret,
-   GitHub App, and signed lead webhook. Start the Compose services and verify
-   the worker's Codex login. Connect the lead at
-   http://orchestrator-api:8080/mcp/<project> using “Verify and add” then
-   “Use in this bot”. Confirm it can list the seven tools.
-
-3. Create one board ticket to add smoke-note.txt. Require the hosted agent to
-   ask which sentence to write before editing, then check the final file.
-   Have the lead read list_work and call approve_plan with the actual ticket
-   ID, current plan revision, code deliverable, and no dependencies.
-
-4. When the signed webhook wakes the lead and get_work shows awaiting_input,
-   record the Cloud thread UUID. Restart only orchestrator-worker and verify
-   the UUID is unchanged. Answer the actual question via send_ticket_input
-   with “Rakazo received the answer.” Then send a separate correction to add
-   a second line, “Correction received.” Use the current sequence for each.
-   If the first patch is already in review, send the correction before approval.
-
-5. Use get_review_evidence to inspect the corrected patch and check output.
-   Leave the ticket in review. Report the deployed commit, ticket link or ID,
-   Cloud UUID before and after restart, acknowledged sequence, artifact
-   revision and SHA-256, and the check showing both lines. If dispatch is
-   uncertain, preserve the ticket and report the last confirmed event before
-   attempting another launch.
+During the trial I will tell you when the ticket is waiting for input.
+At that point restart only orchestrator-worker, confirm it is healthy,
+and tell me when the lead can continue.
 ```
+
+### Connect the lead in Rakazo
+
+In the disposable lead's chat, open **Integrations**, add an MCP server, and enter `http://orchestrator-api:8080/mcp/<project>` using the actual project slug. Enter the project bearer token in the authentication field, select **Verify and add**, then **Use in this bot**. Ask the lead to call `list_work`. Its successful response with a plan revision and an empty ticket list proves this bot can reach its project before a Cloud job starts. If verification fails, check the project URL and bearer token, then the shared network and private endpoint setting on Rakazo's API and worker. If verification succeeds but the tool is missing in chat, check the selected bot and Space.
+
+### Prompt for Rakazo to run the first live test
+
+Paste this into the connected lead's chat after the read-only check succeeds. It uses one board ticket. The separate smoke CLI's `plan` and `verify` commands exercise two tickets.
+
+```text
+Run one live trial using your Rakazo board and the connected orchestrator
+tools. Call list_work and confirm this is the empty disposable project.
+Create one board ticket to add smoke-note.txt. Require the hosted agent to
+ask which sentence to write before editing, then check the final file.
+Call approve_plan with the real ticket ID, current revision, code deliverable,
+and no dependencies. Let the orchestrator launch it.
+
+When the webhook wakes you and get_work shows attention / awaiting_input,
+tell me the question, ticket ID and Cloud thread UUID. Wait for my restart confirmation
+and answer. Recheck the UUID and relay my answer with send_ticket_input using
+the actual question ID. Relay my follow-up correction separately using the
+current input sequence. If a patch is already in review, send the correction
+before approval. If dispatch is uncertain, report it to the VPS operator.
+
+Use get_review_evidence to inspect the corrected patch and check output.
+Leave the ticket in review. Report the ticket link or ID, Cloud UUID before
+and after restart, acknowledged sequence, artifact revision and SHA-256,
+and the check that shows both lines.
+```
+
+Once the operator confirms the restart, answer the lead with `Rakazo received the answer.` Then send a separate message asking it to append `Correction received.` as the second line.
 
 ## First install on the VPS
 
@@ -151,7 +167,7 @@ In Rakazo's MCP integrations, enter `http://orchestrator-api:8080/mcp/example-pr
 1. Create and update tickets using the native Rakazo board. Keep each code ticket small enough for one diff review. Identify blockers and the evidence required to accept the result. Linked GitHub issues can supply context. Use the Rakazo ticket ID as the execution key.
 2. Read `list_work`, then call `approve_plan` with the current plan revision and the complete desired ticket set. Priority 1 is highest. Return eligible and waiting tickets to the requester.
 3. On a wake-up, call `get_work`. Make routine engineering decisions within delegated authority. For a product or scope decision, ask the requester in Rakazo, then relay the answer with `send_ticket_input`, the question ID, and the latest input sequence. Use the same tool without a question ID for steering.
-4. Inspect the exact bytes and checks with `get_review_evidence`. Request changes or approve the exact revision and digest with `record_review`. A later correction or different artifact requires another review. In this release a code approval leaves a publication entry queued.
+4. Inspect the exact bytes and checks with `get_review_evidence`. Request changes or approve the exact revision and digest with `record_review`. A later correction or different artifact requires another review. In this release the ticket then stays approved.
 
 ## Lead and worker contracts
 
@@ -248,9 +264,9 @@ Inspect ticket state and a saved artifact before starting a restored worker. Kee
 
 ## After the hosted trial
 
-Use the code ticket from the trial to finish and verify publication. The existing approval records the artifact revision and digest and emits a durable `publish` entry. The remaining worker implementation must:
+Use the code ticket from the trial to finish and verify publication. The existing approval records the artifact revision and digest. Publication still requires the following changes.
 
-1. Claim that entry, reload the exact approved bytes, validate the SHA-256 and pinned base, and publish the resulting tree without executing repository code on the VPS.
+1. Queue publication durably on code approval, claim that entry, reload the exact approved bytes, validate the SHA-256 and pinned base, and publish the resulting tree without executing repository code on the VPS.
 2. Reuse one ticket branch and one draft PR. Recover a lost GitHub response by looking up the existing branch and PR before retrying. A changed patch needs fresh lead approval. A mismatched PR head or base needs lead attention.
 3. Poll the linked PR. Record merge only for the reviewed head on the configured base. A closed, unmerged PR leaves dependent tickets waiting. A human performs the merge.
 4. Run the two-ticket acceptance across a worker restart, including a simulated interruption after GitHub creates the PR. Confirm the same PR is reused and the dependent gets one distinct Cloud thread. Record the hosted evidence and release revision for the operator taking over the repository.
